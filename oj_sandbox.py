@@ -54,8 +54,14 @@ SAMPLE_INTERVAL = 0.004
 # kali 桌面本身就有十几个进程，设太小会让 bwrap 直接建不出命名空间，必须留足余量。
 RUN_NPROC = 64
 
-# 单次运行最多保留多少输出（超出部分丢弃但继续读取），防止巨量输出把 OJ 内存打爆
-OUTPUT_CAP = 8 * 1024 * 1024
+# 单次运行最多保留多少 stdout（超出部分丢弃但继续读取），超出即判 OLE
+OUTPUT_CAP = 128 * 1024 * 1024
+# stderr 不参与 OLE 判定，只留一小段用于展示编译错误 / 运行诊断
+STDERR_CAP = 64 * 1024
+# /tmp 可写（部分运行时需要），但用 tmpfs 封顶，防止在容器里堆出大文件
+TMPFS_SIZE = 64 * 1024 * 1024
+# /dev/shm 默认是宿主的共享内存：必须换成容器私有的小 tmpfs，否则能写到宿主上
+SHM_SIZE = 8 * 1024 * 1024
 
 ANOMALY_LOG = None            # 由 oj_core 在启动时设为 data/sandbox_anomalies.log
 _LOG_LOCK = threading.Lock()
@@ -332,6 +338,9 @@ def _bwrap_args(workdir, writable, token):
         "--clearenv",
         "--proc", "/proc",
         "--dev", "/dev",
+        "--size", str(SHM_SIZE),     # 共享内存也给容器一份私有的，别落到宿主 /dev/shm
+        "--tmpfs", "/dev/shm",
+        "--size", str(TMPFS_SIZE),   # 只对紧随其后的 --tmpfs 生效
         "--tmpfs", "/tmp",
     ]
     for p in _RO_PATHS:
@@ -435,8 +444,12 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
     out = err = b""
     truncated = [False]
 
-    def _drain(pipe, sink, cap):
-        """读子进程输出，超过 cap 后继续读但丢弃，避免 OJ 侧内存被打爆。"""
+    def _drain(pipe, sink, cap, mark=False):
+        """读子进程输出，超过 cap 后继续读但丢弃，避免 OJ 侧内存被打爆。
+
+        mark=True（stdout）时超出上限会置 truncated，judge 据此判 OLE；
+        stderr 只保留开头一小段用于排错，不计入 OLE。
+        """
         n = 0
         try:
             while True:
@@ -447,7 +460,7 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
                     keep = chunk[:cap - n]
                     sink.append(keep)
                     n += len(keep)
-                    if n >= cap:
+                    if mark and n >= cap:
                         truncated[0] = True
         except (OSError, ValueError):
             pass
@@ -455,8 +468,8 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
     readers = []
     o_buf, e_buf = [], []
     if capture:
-        readers.append(threading.Thread(target=_drain, args=(proc.stdout, o_buf, OUTPUT_CAP), daemon=True))
-        readers.append(threading.Thread(target=_drain, args=(proc.stderr, e_buf, OUTPUT_CAP), daemon=True))
+        readers.append(threading.Thread(target=_drain, args=(proc.stdout, o_buf, OUTPUT_CAP, True), daemon=True))
+        readers.append(threading.Thread(target=_drain, args=(proc.stderr, e_buf, STDERR_CAP), daemon=True))
         for t in readers:
             t.start()
     try:

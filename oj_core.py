@@ -1018,7 +1018,9 @@ def judge(code, lang, cases, scoring="average", job=None):
                 if getattr(r, "anomalies", None):
                     return _sandbox_reject(r.anomalies)   # 沙箱异常 → 整份判 RE
                 if getattr(r, "truncated", False):
-                    return JudgeResult("RE", 0, 0, "输出超过 8MB 上限，已按 RE 处理（不要输出调试信息）")
+                    # 只看 stdout：超过 128MB 判 OLE（不是 RE），stderr 不计
+                    return JudgeResult("OLE", 0, 0,
+                                       "输出超过 128MB 上限（stdout），判为 OLE。请检查是否有死循环输出或调试打印。")
                 elapsed = int((time.time() - start) * 1000)
                 total_runtime = max(total_runtime, elapsed)
                 if r.returncode != 0:

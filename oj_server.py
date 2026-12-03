@@ -186,7 +186,7 @@ label{display:block;margin:10px 0 5px;font-weight:600;color:#546e7a;font-size:14
 .tag.hide{background:#eceff1;color:#546e7a}
 .st{font-weight:700;padding:2px 8px;border-radius:4px;font-size:13px}
 .st.AC{color:#2e7d32} .st.WA{color:#c62828} .st.TLE{color:#ef6c00}
-.st.CE{color:#8e24aa} .st.RE{color:#d32f2f} .st.PENDING{color:#78909c}
+.st.CE{color:#8e24aa} .st.RE{color:#d32f2f} .st.OLE{color:#b26a00} .st.PENDING{color:#78909c}
 pre{background:#263238;color:#eceff1;padding:13px;border-radius:6px;overflow-x:auto;font-size:13px;line-height:1.5}
 .desc{margin:8px 0}
 .meta{color:#78909c;font-size:13px}
@@ -2627,7 +2627,7 @@ document.getElementById('submitBtn').onclick=function(){
 <td><a href="/submissions?status={st}">{st_html}</a></td><td>{esc(score_txt)}</td><td>{r['runtime']}ms</td>
 <td class="meta">{r['created_at']}</td></tr>"""
             st_opts = "".join(f'<option value="{s}" {"selected" if s==status else ""}>{s or "全部"}</option>'
-                              for s in ["", "AC", "WA", "TLE", "CE", "RE", "PENDING"])
+                              for s in ["", "AC", "WA", "TLE", "OLE", "CE", "RE", "PENDING"])
             body = f"""<h1>提交记录</h1>
 <div class="card"><form method="get" action="/submissions" class="row" style="align-items:end">
 <div><label>UID</label><input name="uid" value="{esc(uid)}" placeholder="用户 UID"></div>
@@ -3911,7 +3911,7 @@ setInterval(function(){
                         ensure_ascii=False), "application/json; charset=utf-8")
                 out = core._decode_console(r.stdout)
                 if getattr(r, "truncated", False):
-                    out += "\n[输出超过 8MB，已截断]"
+                    out += "\n[输出超过 128MB，已截断]"
                 if r.stderr:
                     out += "\n[stderr]\n" + core._decode_console(r.stderr)
             except _sp.TimeoutExpired as e:
