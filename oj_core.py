@@ -382,9 +382,25 @@ def init_db():
     tkcols = [r[1] for r in c.execute("PRAGMA table_info(tickets)").fetchall()]
     for col, ddl in (("perm_target", "TEXT DEFAULT ''"),      # 权限变更工单：目标权限
                      ("perm_action", "TEXT DEFAULT ''"),      # grant / revoke
-                     ("improve_item", "TEXT DEFAULT ''")):    # 题目完善工单：完善事项类别
+                     ("improve_item", "TEXT DEFAULT ''"),     # 题目完善工单：完善事项类别
+                     ("article_id", "INTEGER DEFAULT 0")):    # 专栏/题解审核工单：文章号
         if col not in tkcols:
             c.execute(f"ALTER TABLE tickets ADD COLUMN {col} {ddl}")
+    # 题目「题解通道」开关：是否允许该题提交题解（历史题目默认开）
+    pcols = [r[1] for r in c.execute("PRAGMA table_info(problems)").fetchall()]
+    if "allow_solution" not in pcols:
+        c.execute("ALTER TABLE problems ADD COLUMN allow_solution INTEGER DEFAULT 1")
+    # 专栏域（公开/隐藏）
+    if "domain" not in acols:
+        c.execute("ALTER TABLE articles ADD COLUMN domain TEXT DEFAULT 'public'")
+    # 旧专栏文章一次性视为「已通过审核」，避免改版后原有内容从专栏区消失
+    audit_marker = DATA / ".articles_audit_migrated"
+    if not audit_marker.exists():
+        c.execute("UPDATE articles SET audit_status='approved' WHERE audit_status IS NULL OR audit_status=''")
+        try:
+            audit_marker.write_text("1", encoding="utf-8")
+        except OSError:
+            pass
     # 题解审核状态：历史题解一律视为已通过，避免上线后旧题解被隐藏
     c.execute("UPDATE articles SET audit_status='approved' WHERE category='solution' "
               "AND (audit_status IS NULL OR audit_status='')")
@@ -2071,6 +2087,24 @@ def set_problem_domain(pid, domain):
     return d
 
 
+def problem_allow_solution(pid):
+    """该题是否开放「题解通道」（允许提交题解）。"""
+    conn = db()
+    row = conn.execute("SELECT allow_solution FROM problems WHERE id=?", (pid,)).fetchone()
+    conn.close()
+    if not row:
+        return False
+    return bool(row["allow_solution"] if row["allow_solution"] is not None else 1)
+
+
+def set_problem_allow_solution(pid, on):
+    conn = db()
+    conn.execute("UPDATE problems SET allow_solution=? WHERE id=?", (1 if on else 0, pid))
+    conn.commit()
+    conn.close()
+    return bool(on)
+
+
 def set_contest_domain(cid, domain):
     d = normalize_domain(domain)
     conn = db()
@@ -2876,7 +2910,7 @@ ARTICLE_CATEGORIES = (
 ARTICLE_CATEGORY_LABELS = dict(ARTICLE_CATEGORIES)
 
 
-def create_article(uid, username, category, problem_id, title, content):
+def create_article(uid, username, category, problem_id, title, content, domain="public"):
     category = category if category in ARTICLE_CATEGORY_LABELS else "personal"
     pid = int(problem_id or 0) if category == "solution" else 0
     if category == "solution" and pid <= 0:
@@ -2884,10 +2918,11 @@ def create_article(uid, username, category, problem_id, title, content):
     title, content = (title or "").strip(), (content or "").strip()
     if not title or not content:
         return None, "标题和内容不能为空"
-    audit = "pending" if category == "solution" else ""
+    dom = normalize_domain(domain)
+    # 新文章一律「未审核」：不出现在专栏区，只能通过链接分享；审核通过后才推荐展示
     conn = db()
-    cur = conn.execute("""INSERT INTO articles (uid,username,category,problem_id,title,content,audit_status)
-        VALUES (?,?,?,?,?,?,?)""", (uid, username, category, pid, title, content, audit))
+    cur = conn.execute("""INSERT INTO articles (uid,username,category,problem_id,title,content,audit_status,domain)
+        VALUES (?,?,?,?,?,?,'',?)""", (uid, username, category, pid, title, content, dom))
     conn.commit()
     conn.close()
     aid = cur.lastrowid
@@ -2896,7 +2931,7 @@ def create_article(uid, username, category, problem_id, title, content):
     return aid, ""
 
 
-def update_article(aid, category, problem_id, title, content):
+def update_article(aid, category, problem_id, title, content, domain=None):
     category = category if category in ARTICLE_CATEGORY_LABELS else "personal"
     pid = int(problem_id or 0) if category == "solution" else 0
     if category == "solution" and pid <= 0:
@@ -2904,22 +2939,13 @@ def update_article(aid, category, problem_id, title, content):
     title, content = (title or "").strip(), (content or "").strip()
     if not title or not content:
         return False, "标题和内容不能为空"
-    old = get_article(aid)
     conn = db()
-    # 改成题解（或未通过审核的题解被重新编辑）时重新进入待审核队列
-    audit = None
-    if category == "solution":
-        if not old or old["category"] != "solution" or (old["audit_status"] or "") != "approved":
-            audit = "pending"
-    else:
-        audit = ""
-    if audit is None:
-        conn.execute("""UPDATE articles SET category=?,problem_id=?,title=?,content=?,
-            updated_at=datetime('now','localtime') WHERE id=?""", (category, pid, title, content, aid))
-    else:
-        conn.execute("""UPDATE articles SET category=?,problem_id=?,title=?,content=?,audit_status=?,
-            audit_uid=0,audit_note='',audited_at='',updated_at=datetime('now','localtime') WHERE id=?""",
-                     (category, pid, title, content, audit, aid))
+    # 内容改了就回到「未审核」：之前通过审核的也不再推荐展示，需要重新申请
+    conn.execute("""UPDATE articles SET category=?,problem_id=?,title=?,content=?,audit_status='',
+        audit_uid=0,audit_note='',audited_at='',updated_at=datetime('now','localtime') WHERE id=?""",
+                 (category, pid, title, content, aid))
+    if domain is not None:
+        conn.execute("UPDATE articles SET domain=? WHERE id=?", (normalize_domain(domain), aid))
     conn.commit()
     conn.close()
     return True, ""
@@ -2946,22 +2972,51 @@ def get_article(aid):
     return row
 
 
-AUDIT_LABELS = {"pending": "待审核", "approved": "已通过", "rejected": "已驳回", "": "无需审核"}
+AUDIT_LABELS = {"pending": "审核中", "approved": "已推荐", "rejected": "已驳回", "": "未审核"}
+
+
+def set_article_domain(aid, domain):
+    conn = db()
+    conn.execute("UPDATE articles SET domain=? WHERE id=?", (normalize_domain(domain), aid))
+    conn.commit()
+    conn.close()
+    return normalize_domain(domain)
+
+
+def article_audit_state(a):
+    """'' 未审核 / pending 审核中 / approved 已通过（推荐展示） / rejected 已驳回"""
+    return (a["audit_status"] or "") if a else ""
 
 
 def article_can_view(a, viewer):
-    """题解需审核：未通过的只有作者、题解审核员与超级管理员可见。"""
+    """可见性：
+    - 隐藏域：只有作者与内容管理员能看（和题目/比赛的隐藏域一致）；
+    - 已驳回：只有作者与审核员能看；
+    - 其余（含未审核 / 审核中）：**任何人都可以凭链接访问**，只是不会出现在专栏区列表里。
+    """
     if not a:
         return False
-    if (a["category"] or "") != "solution":
-        return True
-    if (a["audit_status"] or "approved") == "approved":
-        return True
-    if not viewer:
+    dom = (a["domain"] if "domain" in a.keys() else "public") or "public"
+    uid = viewer["uid"] if viewer else 0
+    privileged = bool(viewer and (uid == 1 or has_any_perm(viewer)))
+    if dom == "hidden":
+        return bool(viewer) and (uid == a["uid"] or privileged)
+    if (a["audit_status"] or "") == "rejected":
+        return bool(viewer) and (uid == a["uid"] or has_perm(viewer, "solution") or privileged)
+    return True
+
+
+def article_listable(a, viewer, show_all=False):
+    """是否出现在专栏区列表：公开域 + 已通过审核；作者本人/管理员筛选时可见全部。"""
+    if not a:
         return False
-    if viewer["uid"] == a["uid"] or has_perm(viewer, "solution"):
-        return True
-    return False
+    dom = (a["domain"] if "domain" in a.keys() else "public") or "public"
+    uid = viewer["uid"] if viewer else 0
+    if dom == "hidden" and not (viewer and (uid == a["uid"] or uid == 1 or has_any_perm(viewer))):
+        return False
+    if show_all:
+        return article_can_view(a, viewer)
+    return (a["audit_status"] or "") == "approved" and article_can_view(a, viewer)
 
 
 def list_solutions(pid, viewer=None):
@@ -2982,7 +3037,16 @@ def list_solutions(pid, viewer=None):
     return out + mine
 
 
+def list_pending_articles(limit=200):
+    """待审核队列：所有「审核中」的专栏与题解（审核在工单里做，这里只做总览）。"""
+    conn = db()
+    rows = conn.execute("""SELECT * FROM articles WHERE audit_status='pending' ORDER BY id""").fetchall()
+    conn.close()
+    return rows[:limit]
+
+
 def list_pending_solutions(limit=200):
+    """兼容旧调用：只看题解的待审核队列。"""
     conn = db()
     rows = conn.execute("""SELECT * FROM articles WHERE category='solution' AND audit_status='pending'
         ORDER BY id""").fetchall()
@@ -2991,7 +3055,7 @@ def list_pending_solutions(limit=200):
 
 
 def audit_article(aid, status, reviewer, note=""):
-    """题解审核：status ∈ approved/rejected。通过/驳回都会通知作者。"""
+    """专栏 / 题解审核：status ∈ approved/rejected。通过/驳回都会通知作者。"""
     if status not in ("approved", "rejected"):
         return False, "未知的审核结果"
     a = get_article(aid)
@@ -3002,15 +3066,79 @@ def audit_article(aid, status, reviewer, note=""):
         WHERE id=?""", (status, reviewer["uid"], (note or "").strip()[:500], _now_str(), aid))
     conn.commit()
     conn.close()
+    label = ARTICLE_CATEGORY_LABELS.get(a["category"], "文章")
     if status == "approved":
-        notify(a["uid"], "solution", f"题解《{a['title']}》已通过审核",
-               body=f"审核员：{reviewer['username']}" + (f"；评语：{note}" if note else ""),
+        notify(a["uid"], "solution", f"{label}《{a['title']}》已通过审核",
+               body=f"审核员：{reviewer['username']}" + (f"；评语：{note}" if note else "")
+                    + "；已推荐展示。",
                link=f"/article/{aid}", actor_uid=reviewer["uid"], actor_name=reviewer["username"])
     else:
-        notify(a["uid"], "solution", f"题解《{a['title']}》未通过审核",
+        notify(a["uid"], "solution", f"{label}《{a['title']}》未通过审核",
                body=(f"审核员：{reviewer['username']}；理由：{note or '未填写'}"),
                link=f"/article/{aid}", actor_uid=reviewer["uid"], actor_name=reviewer["username"])
     return True, ""
+
+
+def audit_article_by_ticket(tid, aid, status, reviewer, note=""):
+    """在工单里处理专栏/题解审核：写审核结果、回复工单、结单（作者会自动收到通知）。"""
+    ok, err = audit_article(aid, status, reviewer, note)
+    if not ok:
+        return False, err, ""
+    add_ticket_reply(tid, reviewer["uid"], reviewer["username"],
+                     ("审核通过，内容已推荐展示。" if status == "approved"
+                      else f"审核驳回：{note or '未填写理由'}"), is_admin=True)
+    set_ticket_status(tid, "done" if status == "approved" else "rejected",
+                      actor=reviewer,
+                      note=("专栏审核通过" if status == "approved" else "专栏审核驳回"))
+    return True, "", status
+
+
+def article_open_audit_ticket(aid):
+    """该文章当前处理中的审核工单号；没有返回 0。"""
+    conn = db()
+    row = conn.execute("""SELECT id FROM tickets WHERE kind='article' AND article_id=?
+        AND status IN ('open','processing') ORDER BY id DESC LIMIT 1""", (aid,)).fetchone()
+    conn.close()
+    return int(row["id"]) if row else 0
+
+
+def request_article_audit(aid, user):
+    """作者（或管理员）为专栏/题解申请审核：状态置为审核中，并生成一条工单。
+
+    审核改在工单里做：管理员会收到工单通知，处理结果也会通知作者，
+    避免「在专栏区直接点通过」时没人盯着、内容一多就乱。
+    """
+    a = get_article(aid)
+    if not a:
+        return 0, "文章不存在"
+    if user["uid"] != a["uid"] and not has_any_perm(user):
+        return 0, "只能为自己的文章申请审核"
+    if (a["audit_status"] or "") == "approved":
+        return 0, "这篇已经通过审核了"
+    exist = article_open_audit_ticket(aid)
+    if exist:
+        return 0, f"已经在工单 #{exist} 里等着审核了，请耐心等待"
+    conn = db()
+    conn.execute("UPDATE articles SET audit_status='pending' WHERE id=?", (aid,))
+    conn.commit()
+    conn.close()
+    label = ARTICLE_CATEGORY_LABELS.get(a["category"], a["category"])
+    body = (f"申请审核{label}《{a['title']}》。\n\n"
+            f"- 文章链接：/article/{aid}\n"
+            f"- 分类：{label}\n"
+            f"- 作者：{a['username']}\n\n"
+            f"审核通过后会进入"
+            f"{'题目页的题解区' if a['category'] == 'solution' else '专栏区'}推荐展示。")
+    tid, err = create_ticket(user["uid"], user["username"], "article",
+                             f"专栏审核 #{aid}《{a['title']}》", body, article_id=aid)
+    if not tid:
+        # 建工单失败，状态回滚
+        conn = db()
+        conn.execute("UPDATE articles SET audit_status='' WHERE id=?", (aid,))
+        conn.commit()
+        conn.close()
+        return 0, err
+    return tid, ""
 
 
 def bump_article_views(aid):
@@ -3034,6 +3162,7 @@ TICKET_TYPES = (
     ("consult", "一般咨询", True),
     ("feedback", "建议/反馈", True),
     ("problem", "题目完善", True),
+    ("article", "专栏 / 题解审核", False),
     ("solution", "申请/撤销题解", False),
     ("contest", "申请比赛", False),
     ("perm", "权限变更", False),
@@ -3093,7 +3222,7 @@ def unfinished_ticket_count(uid, kind=None):
 
 
 def create_ticket(uid, username, kind, title, content, problem_id=0, contest_id=0,
-                  perm_target="", perm_action="", improve_item=""):
+                  perm_target="", perm_action="", improve_item="", article_id=0):
     kind = kind if kind in TICKET_TYPE_LABELS else "consult"
     title, content = (title or "").strip(), (content or "").strip()
     if not title or not content:
@@ -3133,6 +3262,7 @@ def create_ticket(uid, username, kind, title, content, problem_id=0, contest_id=
         pid, cid = 0, 0
     improve_item = (improve_item if improve_item in PROBLEM_IMPROVE_LABELS else "other") \
         if kind == "problem" else ""
+    aid_rel = int(article_id or 0) if kind == "article" else 0
 
     conn = db()
     if kind == "problem":
@@ -3142,10 +3272,18 @@ def create_ticket(uid, username, kind, title, content, problem_id=0, contest_id=
         if not conn.execute("SELECT 1 FROM problems WHERE id=?", (pid,)).fetchone():
             conn.close()
             return None, "相关题目不存在，请重新选择"
+    if kind == "article":
+        pid, cid = 0, 0
+        if aid_rel <= 0:
+            conn.close()
+            return None, "「专栏 / 题解审核」工单必须指定文章"
+        if not conn.execute("SELECT 1 FROM articles WHERE id=?", (aid_rel,)).fetchone():
+            conn.close()
+            return None, "要审核的文章不存在"
     cur = conn.execute("""INSERT INTO tickets (uid,username,kind,problem_id,contest_id,title,content,
-        perm_target,perm_action,improve_item) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        perm_target,perm_action,improve_item,article_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                        (uid, username, kind, pid, cid, title, content,
-                        perm_target, perm_action, improve_item))
+                        perm_target, perm_action, improve_item, aid_rel))
     conn.commit()
     conn.close()
     tid = cur.lastrowid

@@ -340,6 +340,8 @@ a.pg:hover{border-color:#1abc9c;color:#1abc9c}
 .settings-grid .hint{font-size:12px;color:#90a4ae;margin-top:5px;display:block;line-height:1.5}
 .chkline{display:flex;align-items:center;gap:8px;margin:12px 0 4px}
 .chkline input{width:auto}
+label.chk{display:flex;align-items:center;gap:8px;margin:10px 0 4px;font-weight:600}
+label.chk input{width:auto;margin:0}
 .score-table td{padding:6px 10px}
 .score-table input{padding:5px 8px}
 /* 排行榜 */
@@ -423,8 +425,13 @@ a.pg:hover{border-color:#1abc9c;color:#1abc9c}
   margin:0 0 16px;font-size:13px;color:#14507f;line-height:1.7}
 .vp-tag{display:inline-block;padding:1px 7px;border-radius:10px;background:#e3f2fd;color:#1565c0;
   font-size:11px;border:1px solid #bbdefb;margin-left:6px}
-/* 超大测试文件：只给预览 */
-.big-note{background:#fff8e1;border-left:3px solid #ffb300;border-radius:4px;padding:8px 12px;
+/* 题库的通过状态 / 题解通道打勾打叉 */
+.pv-cell{text-align:center;width:64px}
+.pv{display:inline-block;min-width:16px;font-weight:700;font-size:14px;line-height:1}
+.pv-ac{color:#2e7d32}
+.pv-wa{color:#c62828}
+.pv-none{color:#9aa5ad;font-weight:400}
+/* 超大测试文件：只给预览 */.big-note{background:#fff8e1;border-left:3px solid #ffb300;border-radius:4px;padding:8px 12px;
   margin:6px 0 8px;font-size:12.5px;color:#7a5a00;line-height:1.7}
 .data-preview{max-height:260px;overflow:auto;background:#f6f8fa;border:1px solid #e3e8ee;
   border-radius:6px;padding:10px 12px;margin:0 0 10px;font-size:12px;line-height:1.55;
@@ -1257,20 +1264,26 @@ class Handler(BaseHTTPRequestHandler):
             q = self.params()
             cat = q.get("category", "").strip()
             uid_filter = q.get("uid", "").strip()
+            # 专栏区只展示「公开域 + 已通过审核」；按作者筛选或管理员查看时可以看到自己的全部文章
+            show_all = bool(user and (core.has_any_perm(user)
+                                      or (uid_filter.isdigit() and int(uid_filter) == user["uid"])))
             rows = [a for a in core.list_articles(uid=int(uid_filter) if uid_filter.isdigit() else None,
                                                   category=cat if cat in core.ARTICLE_CATEGORY_LABELS else None)
-                    if core.article_can_view(a, user)]
+                    if core.article_listable(a, user, show_all=show_all)]
             rows, pager = self.paginate(rows, per_page=20)
             items = ""
             for a in rows:
                 label = core.ARTICLE_CATEGORY_LABELS.get(a["category"], a["category"])
                 prob = (f' · <a href="/problem/{a["problem_id"]}">题目 #{a["problem_id"]}</a>'
                         if a["category"] == "solution" and a["problem_id"] else "")
-                stat = (a["audit_status"] or "approved")
+                stat = core.article_audit_state(a)
                 abadge = ""
-                if a["category"] == "solution" and stat != "approved":
-                    abadge = (f' <span class="tstat {core.ticket_status_badge("closed" if stat != "approved" else "done")}">'
-                              f'{esc(core.AUDIT_LABELS.get(stat, stat))}</span>')
+                if stat != "approved":
+                    cls = {"pending": "t-open", "rejected": "t-rejected"}.get(stat, "t-closed")
+                    abadge = (f' <span class="tstat {cls}">{esc(core.AUDIT_LABELS.get(stat, stat))}</span>')
+                dom = (a["domain"] if "domain" in a.keys() else "public") or "public"
+                if show_all and dom == "hidden":
+                    abadge += self.domain_badge(dom)
                 items += f"""<div class="card"><h2><a href="/article/{a['id']}">{esc(a['title'])}</a></h2>
 <p class="meta">{esc(label)}{prob}{abadge} · <a href="/user/{a['uid']}">{self.shown(a)}</a> · {esc(a['created_at'])}</p>
 <div class="desc">{core.md_render(a['content'][:400])}</div></div>"""
@@ -1279,6 +1292,9 @@ class Handler(BaseHTTPRequestHandler):
                 for k, v in core.ARTICLE_CATEGORIES)
             body = f"""<div class="tabs"><a class="tab sel" href="/articles">专栏文章</a>
 {('<a class="tab" href="/articles/new">+ 写文章</a>' if user else '')}</div>
+<div class="rulebox">专栏区只展示<b>已通过审核</b>的公开文章。新文章默认<b>不展示</b>，你可以把
+<code>/article/&lt;编号&gt;</code> 链接直接分享给别人阅读；确认内容没问题后点「申请审核」提交工单，
+审核通过后才会出现在这里被推荐。</div>
 <div class="card"><form method="get" action="/articles" class="row" style="align-items:end">
 <div><label>分类</label><select name="category">{cat_opts}</select></div>
 <div><label>作者 UID</label><input name="uid" value="{esc(uid_filter)}" placeholder="可选"></div>
@@ -1291,19 +1307,30 @@ class Handler(BaseHTTPRequestHandler):
             if self.need_login(user):
                 conn.close()
                 return
-            cat_opts = "".join(f'<option value="{k}">{esc(v)}</option>' for k, v in core.ARTICLE_CATEGORIES)
+            qq = self.params()
+            pre_pid = qq.get("problem_id", "").strip()
+            cat_opts = "".join(
+                f'<option value="{k}" {"selected" if (k == "solution" and pre_pid.isdigit()) else ""}>{esc(v)}</option>'
+                for k, v in core.ARTICLE_CATEGORIES)
             prob_opts = "".join(
-                f'<option value="{r["id"]}">{r["id"]}. {esc(r["title"])}</option>'
-                for r in c.execute("SELECT id,title,domain FROM problems ORDER BY id").fetchall()
+                f'<option value="{r["id"]}" {"selected" if pre_pid.isdigit() and int(pre_pid)==r["id"] else ""}>'
+                f'{r["id"]}. {esc(r["title"])}</option>'
+                for r in c.execute("""SELECT p.id,p.title,p.domain,p.allow_solution FROM problems p
+                                      ORDER BY p.id""").fetchall()
                 if core.can_see(user, r["domain"]))
+            # 只有管理员能设域；普通用户发的一律公开
+            dom_field = self.domain_select("public") if core.has_any_perm(user) else ""
             body = f"""<h1>写文章</h1>
 <div class="card"><form method="post" action="/articles/new">
 <label>标题</label><input name="title" required>
 <label>分类</label><select name="category" id="catSel" onchange="document.getElementById('pidRow').style.display=this.value==='solution'?'':'none'">{cat_opts}</select>
-<div id="pidRow" style="display:none"><label>题目编号（题解必填）</label><select name="problem_id"><option value="0">请选择题目</option>{prob_opts}</select></div>
+<div id="pidRow" style="display:{('block' if pre_pid.isdigit() else 'none')}"><label>题目编号（题解必填）</label>
+<select name="problem_id" id="problem_id"><option value="0">请选择题目</option>{prob_opts}</select></div>
+{dom_field}
 <label>内容（支持 Markdown 与 LaTeX）</label><textarea name="content" rows="14" placeholder="支持 Markdown：标题、列表、链接、加粗、公式、代码块等"></textarea>
 <p class="meta" style="margin-top:6px">标题与内容均不能为空。代码块加语言标注即可获得 IDE 同款代码框（行号 / 语法高亮 / 复制）：<code>```python</code>、<code>```cpp</code>、<code>```cqq</code> 等；不带标注的代码块保持纯文本。
-<br><b>题解需要审核</b>：提交后进入待审核队列，通过后才会出现在题目页「查看题解」中，结果会通过站内通知告诉你。用 <code>@用户名</code> 可以通知其他用户。</p>
+<br><b>发布后默认不展示在专栏区</b>：你可以直接把链接分享给别人；想被推荐展示，点文章页的「申请审核」提交工单，审核通过后才会出现在专栏区（题解则出现在题目页）。
+未开放题解通道的题目不能提交题解。用 <code>@用户名</code> 可以通知其他用户。</p>
 <div style="margin-top:14px"><button class="btn" type="submit">发布</button> <a href="/articles" class="btn grey">取消</a></div></form></div>"""
             conn.close()
             return self.send(200, page("写文章", body, user, "articles"))
@@ -1329,14 +1356,18 @@ class Handler(BaseHTTPRequestHandler):
                 f'{r["id"]}. {esc(r["title"])}</option>'
                 for r in c.execute("SELECT id,title,domain FROM problems ORDER BY id").fetchall()
                 if core.can_see(user, r["domain"]))
+            cur_dom = (a["domain"] if "domain" in a.keys() else "public") or "public"
+            dom_field = self.domain_select(cur_dom) if core.has_any_perm(user) else ""
             body = f"""<h1>编辑文章 #{aid}</h1>
 <div class="card"><form method="post" action="/article/{aid}/edit">
 <label>标题</label><input name="title" value="{esc(a['title'])}" required>
 <label>分类</label><select name="category" id="catSel" onchange="document.getElementById('pidRow').style.display=this.value==='solution'?'':'none'">{cat_opts}</select>
 <div id="pidRow" style="display:{('block' if a['category']=='solution' else 'none')}"><label>题目编号（题解必填）</label>
 <select name="problem_id"><option value="0">请选择题目</option>{prob_opts}</select></div>
+{dom_field}
 <label>内容（支持 Markdown 与 LaTeX）</label><textarea name="content" rows="14">{esc(a['content'])}</textarea>
-<p class="meta" style="margin-top:6px">代码块加语言标注即可获得 IDE 同款代码框（行号 / 语法高亮 / 复制）：<code>```python</code>、<code>```cpp</code>、<code>```cqq</code> 等；不带标注的代码块保持纯文本。</p>
+<p class="meta" style="margin-top:6px">代码块加语言标注即可获得 IDE 同款代码框（行号 / 语法高亮 / 复制）：<code>```python</code>、<code>```cpp</code>、<code>```cqq</code> 等；不带标注的代码块保持纯文本。
+<br><b>改动内容会回到「未审核」状态</b>：改完需要重新点「申请审核」，通过后才会再次出现在专栏区/题目页。</p>
 <div style="margin-top:14px"><button class="btn" type="submit">保存修改</button>
 <a href="/article/{aid}" class="btn grey">取消</a></div></form></div>"""
             conn.close()
@@ -1355,26 +1386,37 @@ class Handler(BaseHTTPRequestHandler):
             label = core.ARTICLE_CATEGORY_LABELS.get(a["category"], a["category"])
             prob = (f' · <a href="/problem/{a["problem_id"]}">题目 #{a["problem_id"]}</a>'
                     if a["category"] == "solution" and a["problem_id"] else "")
-            audit_bar = ""
-            if a["category"] == "solution":
-                stat = a["audit_status"] or "approved"
-                audit_bar = (f'<div class="rulebox"><b>题解审核：</b>'
-                             f'<span class="tstat {core.ticket_status_badge({"pending":"t-open","approved":"t-done"}.get(stat,"t-rejected"))}">'
-                             f'{esc(core.AUDIT_LABELS.get(stat, stat))}</span>'
-                             + (f' · 审核员 UID {a["audit_uid"]}' if a["audit_uid"] else "")
-                             + (f' · 评语：{esc(a["audit_note"])}' if a["audit_note"] else "")
-                             + (' · 通过后其他用户才能看到这篇题解。' if stat == "pending" else "")
-                             + '</div>')
+            stat = core.article_audit_state(a)
+            dom = (a["domain"] if "domain" in a.keys() else "public") or "public"
+            state_cls = {"pending": "t-open", "approved": "t-done", "rejected": "t-rejected"}.get(stat, "t-closed")
+            bar = [f'<b>审核状态：</b><span class="tstat {state_cls}">{esc(core.AUDIT_LABELS.get(stat, stat))}</span>']
+            if stat == "approved":
+                bar.append(' · 已通过审核，展示在' + ('题目页题解区' if a["category"] == "solution" else '专栏区'))
+            elif stat == "pending":
+                bar.append(' · 已提交审核工单，管理员处理后会通知你')
+            elif stat == "rejected":
+                bar.append(' · 审核未通过，修改后可重新申请')
+            else:
+                bar.append(' · 未审核：<b>不会</b>出现在' + ('题目页题解区' if a["category"] == "solution" else '专栏区')
+                           + '，可以先把链接分享给别人阅读')
+            if a["audit_note"]:
+                bar.append(f' · 评语：{esc(a["audit_note"])}')
+            if core.has_any_perm(user):
+                bar.append(f' · 域：{esc(core.DOMAIN_LABELS.get(dom, dom))}')
+            bar.append(f' · 分享链接：<code>/article/{aid}</code>')
+            audit_bar = '<div class="rulebox">' + "".join(bar) + '</div>'
+
             audit_tools = ""
-            if a["category"] == "solution" and (a["audit_status"] or "approved") != "approved" \
-                    and core.has_perm(user, "solution"):
-                audit_tools = (f'<form method="post" action="/article/{aid}/audit" style="margin-top:10px">'
-                               f'<label>审核意见（驳回时必填）</label>'
-                               f'<input name="note" placeholder="可写通过/驳回的理由">'
-                               f'<div style="margin-top:8px">'
-                               f'<button class="btn sm" type="submit" name="status" value="approved">通过</button> '
-                               f'<button class="btn red sm" type="submit" name="status" value="rejected">驳回</button>'
-                               f'</div></form>')
+            if stat in ("", "rejected") and user and (user["uid"] == a["uid"] or core.has_any_perm(user)):
+                audit_tools = (f'<form method="post" action="/article/{aid}/request_audit" style="margin-top:10px">'
+                               f'<button class="btn sm" type="submit">申请审核（提交工单）</button>'
+                               f'<span class="meta" style="margin-left:8px">通过后会出现在专栏区并被推荐展示</span>'
+                               f'</form>')
+            elif stat == "pending":
+                atid = core.article_open_audit_ticket(aid)
+                if atid:
+                    audit_tools = (f'<div style="margin-top:10px" class="meta">审核工单：'
+                                   f'<a href="/ticket/{atid}">#{atid}</a>（管理员在工单里处理）</div>')
             tools = ""
             if user and (user["uid"] == a["uid"] or core.has_any_perm(user)):
                 tools = f"""<div class="btnline" style="margin-top:12px">
@@ -1397,8 +1439,11 @@ class Handler(BaseHTTPRequestHandler):
                                      is_admin=core.can_manage_tickets(user))
             q = self.params()
             st_filter = q.get("status", "").strip()
+            kd_filter = q.get("kind", "").strip()
             if st_filter:
                 rows = [r for r in rows if (r["status"] or "open") == st_filter]
+            if kd_filter in core.TICKET_TYPE_LABELS:
+                rows = [r for r in rows if (r["kind"] or "") == kd_filter]
             rows, pager = self.paginate(rows, per_page=30)
             items = ""
             for t in rows:
@@ -1444,7 +1489,8 @@ class Handler(BaseHTTPRequestHandler):
             q = self.params()
             preselect = q.get("kind", "").strip()
             preselect_pid = q.get("problem_id", "").strip()
-            types = [t for t in core.TICKET_TYPES if (not muted or t[0] == "perm")]
+            types = [t for t in core.TICKET_TYPES
+                     if (not muted or t[0] == "perm") and t[0] != "article"]
             if muted:
                 preselect = "perm"
             type_opts = "".join(
@@ -1560,6 +1606,16 @@ ticketKind(document.getElementById('kindSel').value);
                     rel_info += (f' · <b>完善事项：</b>'
                                  f'{esc(core.PROBLEM_IMPROVE_LABELS.get(imp or "other", "其它题目相关事项"))}')
                 rel_info += "</div>"
+            aid_rel = int(t["article_id"] or 0) if "article_id" in t.keys() else 0
+            if aid_rel:
+                arow = core.get_article(aid_rel)
+                if arow:
+                    astat = core.article_audit_state(arow)
+                    rel_info += (f'<div class="rulebox"><b>相关文章：</b>'
+                                 f'<a href="/article/{aid_rel}">#{aid_rel} {esc(arow["title"])}</a>'
+                                 f' · 当前状态 {esc(core.AUDIT_LABELS.get(astat, astat))}</div>')
+                else:
+                    rel_info += ('<div class="rulebox"><b>相关文章：</b>（文章已删除）</div>')
             if cid_rel:
                 crow = c.execute("SELECT title,domain FROM contests WHERE id=?", (cid_rel,)).fetchone()
                 ctitle = (esc(crow["title"]) if crow and core.can_see(user, crow["domain"])
@@ -1582,6 +1638,11 @@ ticketKind(document.getElementById('kindSel').value);
                 if t["kind"] == "perm":
                     admin_box += f"""<form class="inline" method="post" action="/ticket/{tid}/approve_perm" onsubmit="return confirm('按申请内容执行权限变更？')">
 <button class="btn sm" type="submit">批准：执行权限变更</button></form>"""
+                if t["kind"] == "article" and aid_rel:
+                    admin_box += f"""<form method="post" action="/ticket/{tid}/article_audit" class="row" style="align-items:end;margin-top:8px">
+<div><label>审核意见（驳回时必填，会通知作者）</label><input name="note" placeholder="可留空"></div>
+<div style="flex:0 0 auto"><button class="btn sm" type="submit" name="status" value="approved">通过：推荐展示</button>
+<button class="btn red sm" type="submit" name="status" value="rejected">驳回</button></div></form>"""
                 if t["kind"] == "deactivate" and core.has_perm(user, "user"):
                     admin_box += f"""<form class="inline" method="post" action="/ticket/{tid}/approve_deactivate" onsubmit="return confirm('批准注销并封禁该账号？仅打标记、不删除任何信息，之后可解封。')">
 <button class="btn red sm" type="submit">批准：封禁账号</button></form>"""
@@ -1812,15 +1873,32 @@ ticketKind(document.getElementById('kindSel').value);
                                           + where + " ORDER BY p.id", vals).fetchall()
                     if core.can_see(user, r["domain"])]
             is_admin = core.has_perm(user, "problem")
+            # 当前用户的通过情况：AC 过的题打勾、提交过但没 AC 打叉、没提交过打横杠
+            status_map = {}
+            if user:
+                for s in c.execute("""SELECT problem_id,
+                        MAX(CASE WHEN status='AC' THEN 1 ELSE 0 END) AS ac,
+                        COUNT(*) AS n
+                        FROM submissions WHERE uid=? GROUP BY problem_id""", (user["uid"],)).fetchall():
+                    status_map[s["problem_id"]] = "ac" if s["ac"] else "wa"
             rows, pager = self.paginate(rows)
             trs = ""
             for r in rows:
                 dom_col = f"<td>{self.domain_badge(r['domain'])}</td>" if is_admin else ""
-                trs += f"""<tr><td>{r['id']}</td><td><a href="/problem/{r['id']}">{esc(r['title'])}</a></td>
+                st = status_map.get(r["id"])
+                mark = {"ac": '<span class="pv pv-ac" title="已通过">✓</span>',
+                        "wa": '<span class="pv pv-wa" title="提交过但未通过">✗</span>'}.get(
+                            st, '<span class="pv pv-none" title="没有提交记录">–</span>')
+                allow_sol = r["allow_solution"] if "allow_solution" in r.keys() else 1
+                sol_mark = ('<span class="pv pv-ac" title="已开放题解通道">✓</span>' if allow_sol
+                            else '<span class="pv pv-wa" title="未开放题解通道，不能提交题解">✗</span>')
+                trs += f"""<tr><td class="pv-cell">{mark}</td><td>{r['id']}</td>
+<td><a href="/problem/{r['id']}">{esc(r['title'])}</a></td>
 <td>{self.diff_badge(r['difficulty'])}</td><td>{self.tag_badges(r['tags'])}</td>
-<td>{r['time_limit']}ms</td><td class="meta">{self.shown(r, 'nickname', 'owner_uid')}</td>{dom_col}</tr>"""
+<td class="meta">{self.shown(r, 'nickname', 'owner_uid')}</td>{dom_col}
+<td class="pv-cell">{sol_mark}</td></tr>"""
             dom_th = "<th>域</th>" if is_admin else ""
-            colspan = 7 if is_admin else 6
+            colspan = 8 if is_admin else 7
             diff_opts = '<option value="">全部难度</option>' + "".join(
                 f'<option value="{d}" {"selected" if d==df else ""}>{d}</option>' for d in core.DIFFICULTIES)
             tag_opts = '<option value="">全部标签</option>' + "".join(
@@ -1834,7 +1912,7 @@ ticketKind(document.getElementById('kindSel').value);
 <div><label>难度</label><select name="difficulty">{diff_opts}</select></div>
 <div><label>标签</label><select name="tag">{tag_opts}</select></div>
 <div style="flex:0 0 auto"><button class="btn" type="submit">搜索</button><a href="/problems" class="btn grey">重置</a></div></form></div>
-<div class="card"><table><tr><th>编号</th><th>题目</th><th>难度</th><th>标签</th><th>时限</th><th>出题人</th>{dom_th}</tr>
+<div class="card"><table><tr><th>通过</th><th>编号</th><th>题目</th><th>难度</th><th>标签</th><th>出题人</th>{dom_th}<th>题解通道</th></tr>
 {trs or f'<tr><td colspan="{colspan}">暂无题目</td></tr>'}</table>{pager}</div>"""
             conn.close()
             return self.send(200, page("题库", body, user, "problems"))
@@ -2012,6 +2090,7 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
                 conn.close()
                 return self.send(403, page("403", "<div class='card'>只有出题人或管理员可以编辑</div>", user))
             sample_case = next((x for x in cases if x[5]), ("", ""))
+            allow_sol = core.problem_allow_solution(pid)
             diff_opts = "".join(f'<option value="{d}" {"selected" if d==meta.get("difficulty") else ""}>{d}</option>'
                                 for d in core.DIFFICULTIES)
             sample_rows = "".join(
@@ -2032,6 +2111,7 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <div><label>空间(MiB)</label><input name="memory_limit" type="number" value="{cfg.get('memory_limit',256*core.MB)//(1024*1024)}"></div></div>
 <label>标签（从预设标签库勾选，避免分隔符不统一）</label>
 <div style="background:#f7f9fa;border-radius:6px;padding:12px">{self.tag_checkboxes(meta.get('tags',''))}</div>
+<label class="chk"><input type="checkbox" name="allow_solution" value="1" {'checked' if allow_sol else ''}> 开放题解通道（允许提交本题题解；题库列表会显示 ✓/✗）</label>
 <label>题目描述（洛谷格式 Markdown）</label><textarea name="description" rows="10">{esc(st.get('description',''))}</textarea>
 <div class="row"><div><label>输入格式</label><textarea name="input_desc" rows="3">{esc(st.get('input_desc',''))}</textarea></div>
 <div><label>输出格式</label><textarea name="output_desc" rows="3">{esc(st.get('output_desc',''))}</textarea></div></div>
@@ -2494,24 +2574,27 @@ document.getElementById('submitBtn').onclick=function(){
                     f"<h1>题解暂不可用</h1><div class='warnbox'>{esc(reason)}</div>"
                     f"<div class='card'><a href='{back}'>返回题目</a>"
                     f" · <a href='/contest/{sol_cid}'>返回比赛</a></div>", user, "problems"))
+            allow_sol = core.problem_allow_solution(pid)
             rows = core.list_solutions(pid, viewer=user)
             total = len(rows)
             rows, pager = self.paginate(rows, per_page=20)
             items = ""
             for a in rows:
-                stat = (a["audit_status"] or "approved")
+                stat = core.article_audit_state(a)
                 badge = ""
                 if stat != "approved":
                     badge = (f'<span class="tstat {core.ticket_status_badge("closed")}">'
-                             f'{esc(core.AUDIT_LABELS.get(stat, stat))}·仅自己与审核员可见</span> ')
+                             f'{esc(core.AUDIT_LABELS.get(stat, stat))}·尚未推荐展示</span> ')
                 items += f"""<div class="card"><h2><a href="/article/{a['id']}">{esc(a['title'])}</a></h2>
 <p class="meta">{badge}<a href="/user/{a['uid']}">{self.shown(a)}</a> · {a['views']} 次浏览 · {esc(a['created_at'])}</p>
 <div class="desc">{core.md_render(a['content'][:400])}</div></div>"""
             body = f"""<div class="tabs"><a class="tab" href="/problem/{pid}">题目</a>
 <a class="tab sel" href="/problem/{pid}/solutions">查看题解</a>
 <a class="tab" href="/problem/{pid}/submissions">本题记录</a>
-{('<a class="tab" href="/articles/new">+ 写题解</a>' if user else '')}</div>
-<div class="card"><h1>题目 #{pid} 的题解</h1><p class="meta">按人气排序，共 {total} 篇。题解需通过审核后才会公开。</p></div>
+{(f'<a class="tab" href="/articles/new?problem_id={pid}">+ 写题解</a>' if (user and allow_sol) else
+  ('<span class="tab" style="opacity:.45;cursor:not-allowed" title="该题未开放题解通道">题解通道已关闭</span>' if user else ''))}</div>
+<div class="card"><h1>题目 #{pid} 的题解</h1><p class="meta">按人气排序，共 {total} 篇。
+题解发布后默认不展示，作者点「申请审核」提交工单、管理员通过后才会出现在这里。</p></div>
 {items or '<div class="card">暂无题解，欢迎来写第一篇。</div>'}{pager}"""
             conn.close()
             return self.send(200, page("查看题解", body, user, "problems"))
@@ -2818,6 +2901,7 @@ document.getElementById('submitBtn').onclick=function(){
 <label>标签（从预设标签库勾选，可在题库页「标签管理」增删）</label>
 <div style="background:#f7f9fa;border-radius:6px;padding:12px">{self.tag_checkboxes("")}</div>
 <label>计分方式</label><select name="scoring"><option value="average">均分（每题100分平分）</option><option value="custom">自定义（测试数据里指定）</option></select>
+<label class="chk"><input type="checkbox" name="allow_solution" value="1" checked> 开放题解通道（允许提交本题题解；题库列表会显示 ✓/✗）</label>
 <label>题目描述（支持洛谷格式 Markdown 与 $LaTeX$ 公式）</label><textarea name="description" rows="5"></textarea>
 <div class="row"><div><label>输入格式</label><textarea name="input_desc" rows="3"></textarea></div>
 <div><label>输出格式</label><textarea name="output_desc" rows="3"></textarea></div></div>
@@ -3034,17 +3118,19 @@ document.getElementById('submitBtn').onclick=function(){
             solution_card = ""
             if P["solution"]:
                 srows = ""
-                pend = core.list_pending_solutions()
-                for a in pend:
-                    srows += f"""<div class="audit-item"><h3><a href="/article/{a['id']}">{esc(a['title'])}</a></h3>
-<p class="meta">题目 #{a['problem_id']} · {self.shown(a)} · {esc(a['created_at'])}</p>
-<form method="post" action="/article/{a['id']}/audit" style="margin-top:6px">
-<input name="note" placeholder="审核意见（驳回时必填）" style="margin-bottom:6px">
-<button class="btn sm" type="submit" name="status" value="approved">通过</button>
-<button class="btn red sm" type="submit" name="status" value="rejected">驳回</button></form></div>"""
-                solution_card = f"""<div class="card"><h2>题解审核</h2>
-<p class="meta">待审核 {len(pend)} 篇。通过后题解才会出现在题目页「查看题解」中，并通过站内通知告诉作者。</p>
-{srows or '<p class="meta">暂无待审核的题解</p>'}</div>"""
+                pend = core.list_pending_articles()
+                for a in pend[:10]:
+                    atid = core.article_open_audit_ticket(a["id"])
+                    goto = (f'<a href="/ticket/{atid}">去工单 #{atid} 处理</a>' if atid
+                            else '<span class="meta">作者还没提交审核工单</span>')
+                    srows += (f'<div class="audit-item"><h3><a href="/article/{a["id"]}">{esc(a["title"])}</a></h3>'
+                              f'<p class="meta">题目 #{a["problem_id"]} · {self.shown(a)} · {esc(a["created_at"])}</p>'
+                              f'<p class="meta">{goto}</p></div>')
+                solution_card = f"""<div class="card"><h2>专栏 / 题解审核</h2>
+<p class="meta">审核统一走<b>工单</b>：作者在文章页点「申请审核」生成工单，管理员在工单里「通过 / 驳回」，
+作者会收到站内通知，不会漏也不会乱。当前待审核 {len(pend)} 篇。</p>
+{srows or '<p class="meta">暂无待审核内容</p>'}
+<p class="meta" style="margin-top:8px"><a href="/tickets?kind=article">查看全部审核工单 →</a></p></div>"""
 
             # 权限分配（仅超级管理员）
             perm_card = ""
@@ -3561,9 +3647,16 @@ setInterval(function(){
             if self.need_login(user):
                 return
             p = self.params()
+            cat = p.get("category", "personal")
+            pid_chk = int(p.get("problem_id", "0") or 0)
+            if cat == "solution" and pid_chk > 0 and not core.problem_allow_solution(pid_chk):
+                return self.send(200, page("发布失败",
+                    "<div class='err'>这道题没有开放题解通道，不能提交题解。</div>"
+                    "<div class='card'><a href='/articles/new'>返回</a></div>", user))
+            dom = p.get("domain", "public") if core.has_any_perm(user) else "public"
             aid, err = core.create_article(user["uid"], user["username"],
-                                           p.get("category", "personal"), p.get("problem_id", "0"),
-                                           p.get("title", ""), p.get("content", ""))
+                                           cat, p.get("problem_id", "0"),
+                                           p.get("title", ""), p.get("content", ""), domain=dom)
             if not aid:
                 return self.send(200, page("发布失败", f"<div class='err'>{esc(err)}</div>"
                                            "<div class='card'><a href='/articles/new'>返回</a></div>", user))
@@ -3580,12 +3673,26 @@ setInterval(function(){
             if user["uid"] != a["uid"] and not core.has_any_perm(user):
                 return self.send(403, page("403", "<div class='card'>无权限</div>", user))
             p = self.params()
+            dom = p.get("domain") if core.has_any_perm(user) else None
             ok, err = core.update_article(aid, p.get("category", "personal"), p.get("problem_id", "0"),
-                                          p.get("title", ""), p.get("content", ""))
+                                          p.get("title", ""), p.get("content", ""), domain=dom)
             if not ok:
                 return self.send(200, page("保存失败", f"<div class='err'>{esc(err)}</div>"
                                            f"<div class='card'><a href='/article/{aid}/edit'>返回</a></div>", user))
             return self.send(303, "", headers=[("Location", f"/article/{aid}")])
+
+        m = re.fullmatch(r"/article/(\d+)/request_audit", path)
+        if m:
+            aid = int(m.group(1))
+            if self.need_login(user):
+                return
+            tid, err = core.request_article_audit(aid, user)
+            if not tid:
+                a = core.get_article(aid)
+                back = f"/article/{aid}" if a else "/articles"
+                return self.send(200, page("无法申请审核",
+                    f"<div class='err'>{esc(err)}</div><div class='card'><a href='{back}'>返回</a></div>", user))
+            return self.send(303, "", headers=[("Location", f"/ticket/{tid}")])
 
         m = re.fullmatch(r"/article/(\d+)/delete", path)
         if m:
@@ -3639,6 +3746,24 @@ setInterval(function(){
             tid = int(m.group(1))
             p = self.params()
             core.set_ticket_status(tid, p.get("status", "open"), actor=user, note=p.get("note", ""))
+            return self.send(303, "", headers=[("Location", f"/ticket/{tid}")])
+
+        m = re.fullmatch(r"/ticket/(\d+)/article_audit", path)
+        if m:
+            if not core.can_manage_tickets(user):
+                return self.send(403, page("403", "<div class='card'>无权限</div>", user))
+            tid = int(m.group(1))
+            t = core.get_ticket(tid)
+            if not t or t["kind"] != "article":
+                return self.send(404, page("404", "<div class='card'>工单不存在</div>", user))
+            aid = int(t["article_id"] or 0)
+            p = self.params()
+            status = p.get("status", "")
+            note = p.get("note", "")
+            ok, err, info = core.audit_article_by_ticket(tid, aid, status, user, note)
+            if not ok:
+                return self.send(200, page("处理失败", f"<div class='err'>{esc(err)}</div>"
+                                           f"<div class='card'><a href='/ticket/{tid}'>返回</a></div>", user))
             return self.send(303, "", headers=[("Location", f"/ticket/{tid}")])
 
         m = re.fullmatch(r"/ticket/(\d+)/approve_perm", path)
@@ -3735,19 +3860,6 @@ setInterval(function(){
                 return self.send(403, page("403", "<div class='card'>无权限</div>", user))
             core.delete_post(int(m.group(1)), actor_uid=user["uid"], actor_name=user["username"])
             return self.send(303, "", headers=[("Location", "/discuss")])
-
-        m = re.fullmatch(r"/article/(\d+)/audit", path)
-        if m:
-            if not core.has_perm(user, "solution"):
-                return self.send(403, page("403", "<div class='card'>无权限</div>", user))
-            aid = int(m.group(1))
-            p = self.params()
-            status = p.get("status", "")
-            ok, err = core.audit_article(aid, status, user, p.get("note", ""))
-            if not ok:
-                return self.send(200, page("审核失败", f"<div class='err'>{esc(err)}</div>"
-                                           f"<div class='card'><a href='/article/{aid}'>返回</a></div>", user))
-            return self.send(303, "", headers=[("Location", f"/article/{aid}")])
 
         if path == "/notifications/read_all":
             if user:
@@ -3917,6 +4029,7 @@ setInterval(function(){
                                      memory_limit=cfg["memory_limit"])
             if core.has_perm(user, "problem") and "domain" in p:
                 core.set_problem_domain(pid, p.get("domain", "public"))
+            core.set_problem_allow_solution(pid, "allow_solution" in p)
             return self.send(303, "", headers=[("Location", f"/problem/{pid}")])
 
         m = re.fullmatch(r"/problem/(\d+)/data/(\d+)", path)
@@ -4092,6 +4205,7 @@ setInterval(function(){
                          "output_desc": p.get("output_desc", ""), "data_range": p.get("data_range", ""),
                          "hint": p.get("hint", "")}
             config = {"time_limit": tl, "memory_limit": ml, "scoring": scoring}
+            core.set_problem_allow_solution(pid, "allow_solution" in p)
             core.write_problem_files(pid, meta, statement, config, samples)
             if zip_data:
                 n_tests, zerr = core.import_zip_cases(
