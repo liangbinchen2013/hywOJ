@@ -115,6 +115,10 @@ def init_db():
     CREATE TABLE IF NOT EXISTS uid_reserved (
         uid INTEGER PRIMARY KEY
     );
+    CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT DEFAULT ''
+    );
     CREATE TABLE IF NOT EXISTS problems (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         owner_uid INTEGER NOT NULL,
@@ -391,6 +395,11 @@ def init_db():
     pcols = [r[1] for r in c.execute("PRAGMA table_info(problems)").fetchall()]
     if "allow_solution" not in pcols:
         c.execute("ALTER TABLE problems ADD COLUMN allow_solution INTEGER DEFAULT 1")
+    if "judge_paused" not in pcols:
+        c.execute("ALTER TABLE problems ADD COLUMN judge_paused INTEGER DEFAULT 0")
+    ccols2 = [r[1] for r in c.execute("PRAGMA table_info(contests)").fetchall()]
+    if "judge_paused" not in ccols2:
+        c.execute("ALTER TABLE contests ADD COLUMN judge_paused INTEGER DEFAULT 0")
     # 专栏域（公开/隐藏）
     if "domain" not in acols:
         c.execute("ALTER TABLE articles ADD COLUMN domain TEXT DEFAULT 'public'")
@@ -972,6 +981,52 @@ def _limits_preexec(mem_bytes):
     return set_limits
 
 
+# ---------- 强制停止评测 ----------
+_JUDGE_CANCEL = set()
+_JUDGE_CANCEL_LOCK = threading.Lock()
+
+STATUS_LABELS = {"AC": "AC", "WA": "WA", "TLE": "TLE", "OLE": "OLE", "CE": "CE",
+                 "RE": "RE", "PENDING": "评测中", "CANCELLED": "已中止", "PAUSED": "已暂停"}
+
+
+def status_text(st):
+    return STATUS_LABELS.get(st or "", st or "")
+
+
+def cancel_judge(sid):
+    """中止某个提交的评测：标记 + 杀掉它正在跑的容器，返回杀掉的进程组数。"""
+    sid = int(sid or 0)
+    if sid <= 0:
+        return 0
+    with _JUDGE_CANCEL_LOCK:
+        _JUDGE_CANCEL.add(sid)
+    return _sandbox.kill_jobs(sid) if _sandbox is not None else 0
+
+
+def cancel_all_judges():
+    """中止所有正在跑的评测（先标记全部活跃提交，再杀全部容器）。"""
+    active = _sandbox.active_jobs() if _sandbox is not None else {}
+    with _JUDGE_CANCEL_LOCK:
+        _JUDGE_CANCEL.update(int(k) for k in active)
+    return _sandbox.kill_jobs(None) if _sandbox is not None else 0
+
+
+def judge_cancelled(sid):
+    with _JUDGE_CANCEL_LOCK:
+        return int(sid or 0) in _JUDGE_CANCEL
+
+
+def clear_judge_cancel(sid):
+    with _JUDGE_CANCEL_LOCK:
+        _JUDGE_CANCEL.discard(int(sid or 0))
+
+
+def running_judges():
+    if _sandbox is None:
+        return {}
+    return _sandbox.active_jobs()
+
+
 def judge_workers():
     """并行评测的 worker 数：默认取系统核数的一半（至少 1、最多 8）。
 
@@ -997,6 +1052,10 @@ def judge(code, lang, cases, scoring="average", job=None):
     """
     job = dict(job or {})
     job["lang"] = job.get("lang") or lang
+    _sid = int(job.get("sid") or 0)
+    if _sid and judge_cancelled(_sid):
+        clear_judge_cancel(_sid)
+        return JudgeResult("CANCELLED", 0, 0, "本次评测已被管理员中止。")
     # 代码安全检查：命中禁止项直接 CE，不编译不运行
     safe, reason = check_code_safety(code, lang)
     if not safe:
@@ -1007,10 +1066,15 @@ def judge(code, lang, cases, scoring="average", job=None):
         ok, msg, run_cmd = compile_code(lang, code, workdir, job=job)
         if not ok:
             # 编译信息里不暴露服务器绝对路径
+            # 编译期间被管理员强制停止：编译进程是被我们杀的，不能误判成 CE
+            if _sid and judge_cancelled(_sid):
+                return JudgeResult("CANCELLED", 0, 0, "本次评测已被管理员中止。")
             msg = str(msg).replace(str(workdir) + os.sep, "").replace(str(workdir), "")
             if msg.startswith(SB_ERR_PREFIX):
                 return JudgeResult("RE", 0, 0, msg)   # 沙箱本身出问题 → RE，不是选手的锅
             return JudgeResult("CE", 0, 0, msg)
+        if _sid and judge_cancelled(_sid):
+            return JudgeResult("CANCELLED", 0, 0, "本次评测已被管理员中止。")
         total_score, max_score, total_runtime = 0, 0, 0
         workers = min(judge_workers(), max(1, len(cases)))
         cancel = threading.Event()
@@ -1036,7 +1100,7 @@ def judge(code, lang, cases, scoring="average", job=None):
 
         def run_one(idx, case):
             """跑单个测试点：每次都是**全新容器**，容器退出即等价于沙箱重启。"""
-            if cancel.is_set():
+            if cancel.is_set() or (_sid and judge_cancelled(_sid)):
                 return {"case": idx, "status": "SKIP", "score": 0, "runtime": 0}
             stdin_data = _load(case[0])
             expected = _load(case[1])
@@ -1048,6 +1112,10 @@ def judge(code, lang, cases, scoring="average", job=None):
                 r = _sb_run(run_cmd, workdir=workdir, stdin_data=stdin_data.encode("utf-8"),
                             timeout=max(0.1, tl / 1000.0), mem_bytes=mem,
                             cpu_seconds=max(2, int(tl / 1000.0) + 2), job=job, phase="run")
+                if _sid and judge_cancelled(_sid):
+                    # 被管理员强制停止：容器是被我们杀的，不当作沙箱异常
+                    _abort(JudgeResult("CANCELLED", 0, 0, "本次评测已被管理员中止。"))
+                    return {"case": idx, "status": "CANCELLED", "score": 0, "runtime": 0}
                 if getattr(r, "anomalies", None):
                     _abort(_sandbox_reject(r.anomalies))       # 沙箱异常 → 整份判 RE
                     return {"case": idx, "status": "RE", "score": 0, "runtime": 0}
@@ -1070,6 +1138,9 @@ def judge(code, lang, cases, scoring="average", job=None):
                 return {"case": idx, "status": "WA", "score": 0, "runtime": elapsed,
                         "got": out[:300], "expected": expected[:300]}
             except subprocess.TimeoutExpired as e:
+                if _sid and judge_cancelled(_sid):
+                    _abort(JudgeResult("CANCELLED", 0, 0, "本次评测已被管理员中止。"))
+                    return {"case": idx, "status": "CANCELLED", "score": 0, "runtime": 0}
                 if getattr(e, "anomalies", None):
                     _abort(_sandbox_reject(e.anomalies))
                 return {"case": idx, "status": "TLE", "score": 0, "runtime": tl}
@@ -1084,7 +1155,7 @@ def judge(code, lang, cases, scoring="average", job=None):
                 futs = [ex.submit(run_one, i, c) for i, c in enumerate(cases, 1)]
                 results = [f.result() for f in futs]
         if stop.get("result") is not None:
-            # 沙箱出问题时仍走一次收尾，把残留清掉再返回
+            # 沙箱出问题 / 被中止时仍走一次收尾，把残留清掉再返回
             _sandbox_session_end(job, workdir)
             return stop["result"]
         # 整题评完：重启式收尾（清理残留 + 核验），免得影响下一份提交
@@ -1107,6 +1178,8 @@ def judge(code, lang, cases, scoring="average", job=None):
         detail = json.dumps({"results": results, "max_score": max_score}, ensure_ascii=False)
         return JudgeResult(status, total_score, total_runtime, detail)
     finally:
+        if _sid:
+            clear_judge_cancel(_sid)
         shutil.rmtree(workdir, ignore_errors=True)
 
 
@@ -2150,6 +2223,73 @@ def problem_allow_solution(pid):
     if not row:
         return False
     return bool(row["allow_solution"] if row["allow_solution"] is not None else 1)
+
+
+# ---------- 站点设置 / 评测开关 ----------
+def get_setting(key, default=""):
+    conn = db()
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    conn.close()
+    return (row["value"] if row and row["value"] is not None else default)
+
+
+def set_setting(key, value):
+    conn = db()
+    conn.execute("INSERT INTO settings (key,value) VALUES (?,?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+    conn.commit()
+    conn.close()
+    return str(value)
+
+
+def judge_globally_paused():
+    return str(get_setting("judge_paused", "0")) == "1"
+
+
+def set_judge_global_paused(on):
+    set_setting("judge_paused", "1" if on else "0")
+    return bool(on)
+
+
+def problem_judge_paused(pid):
+    conn = db()
+    row = conn.execute("SELECT judge_paused FROM problems WHERE id=?", (pid,)).fetchone()
+    conn.close()
+    return bool(row and row["judge_paused"])
+
+
+def contest_judge_paused(cid):
+    if not cid:
+        return False
+    conn = db()
+    row = conn.execute("SELECT judge_paused FROM contests WHERE id=?", (cid,)).fetchone()
+    conn.close()
+    return bool(row and row["judge_paused"])
+
+
+def set_problem_judge_paused(pid, on):
+    conn = db()
+    conn.execute("UPDATE problems SET judge_paused=? WHERE id=?", (1 if on else 0, pid))
+    conn.commit()
+    conn.close()
+
+
+def set_contest_judge_paused(cid, on):
+    conn = db()
+    conn.execute("UPDATE contests SET judge_paused=? WHERE id=?", (1 if on else 0, cid))
+    conn.commit()
+    conn.close()
+
+
+def judge_block_reason(problem_id, contest_id=0):
+    """提交前的评测开关检查：返回中文原因（空串表示可以提交）。"""
+    if judge_globally_paused():
+        return "站点已暂停评测（管理员操作），请稍后再提交。"
+    if problem_judge_paused(problem_id):
+        return "这道题的评测已被管理员暂停，请稍后再提交。"
+    if contest_id and contest_judge_paused(contest_id):
+        return "该比赛的评测已被管理员暂停，请稍后再提交。"
+    return ""
 
 
 def set_problem_allow_solution(pid, on):

@@ -82,6 +82,62 @@ SHM_SIZE = int(os.environ.get("HYWOJ_SHM_MB", "32")) * 1024 * 1024
 ANOMALY_LOG = None            # 由 oj_core 在启动时设为 data/sandbox_anomalies.log
 _LOG_LOCK = threading.Lock()
 
+# 正在运行的容器：提交号 → {进程组 pid}。用于「强制停止评测」时精确杀进程组。
+_ACTIVE = {}
+_ACTIVE_LOCK = threading.Lock()
+_KILLED_BY_US = set()         # 被管理员主动杀掉的进程组，不算「沙箱被终止」异常
+
+
+def register_job(sid, pid):
+    sid = int(sid or 0)
+    if sid <= 0:
+        return
+    with _ACTIVE_LOCK:
+        _ACTIVE.setdefault(sid, set()).add(int(pid))
+
+
+def unregister_job(sid, pid):
+    sid = int(sid or 0)
+    if sid <= 0:
+        return
+    with _ACTIVE_LOCK:
+        group = _ACTIVE.get(sid)
+        if group:
+            group.discard(int(pid))
+            if not group:
+                _ACTIVE.pop(sid, None)
+
+
+def active_jobs():
+    """{提交号: 正在跑的容器数}，管理面板展示用。"""
+    with _ACTIVE_LOCK:
+        return {k: len(v) for k, v in _ACTIVE.items()}
+
+
+def kill_jobs(sid=None):
+    """强制杀掉正在运行的容器（sid 为空则全部）。返回杀掉的进程组数。"""
+    with _ACTIVE_LOCK:
+        targets = []
+        for k, pids in list(_ACTIVE.items()):
+            if sid is None or int(k) == int(sid):
+                targets.extend(pids)
+    killed = 0
+    for pid in targets:
+        _KILLED_BY_US.add(pid)
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(pid, SIGKILL)  # 整个会话一起杀（bwrap + 子进程）
+            else:
+                os.kill(pid, SIGTERM)    # Windows 开发机：TerminateProcess
+            killed += 1
+        except (OSError, ValueError, AttributeError):
+            try:
+                os.kill(pid, SIGKILL)
+                killed += 1
+            except OSError:
+                pass
+    return killed
+
 # 异常类型 → 面向用户的中文说明
 KIND_LABELS = {
     "sandbox_error": "沙箱启动/运行失败",
@@ -473,6 +529,9 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
         preexec_fn=pre,
         start_new_session=True,
     )
+    _job_sid = int((job or {}).get("sid") or 0)
+    if _job_sid:
+        register_job(_job_sid, proc.pid)
     stop = threading.Event()
     watcher = None
     if ENABLED and monitor and SIDE_CHANNEL:
@@ -539,6 +598,8 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
         except Exception:
             pass
     finally:
+        if _job_sid:
+            unregister_job(_job_sid, proc.pid)
         for t in readers:
             t.join(2.0)
         out = b"".join(o_buf)
@@ -564,7 +625,7 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
                                      err_text.strip()[:300], {"returncode": rc}))
     # 2) 容器被强行终止（外部 kill / 关机）。bwrap 会把子进程的信号转成 128+sig 返回，
     #    如果 bwrap 自己被杀则直接是 -sig，两种都算。超时是我们自己杀的不算。
-    if (not timed_out) and rc is not None:
+    if (not timed_out) and rc is not None and proc.pid not in _KILLED_BY_US:
         if (rc < 0 and -rc in (SIGKILL, SIGTERM)) or \
                 rc in (128 + SIGKILL, 128 + SIGTERM):
             anomalies.append(log_anomaly("sandbox_killed", job, phase,
@@ -595,6 +656,7 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
         anomalies.append(log_anomaly("leftover", job, phase,
                                      "评测结束后残留 %d 个进程" % len(leftover),
                                      {"pids": leftover[:8]}))
+    _KILLED_BY_US.discard(proc.pid)
     if timed_out:
         raise SandboxTimeout(argv, timeout, output=out, stderr=err, anomalies=anomalies)
     return RunResult(rc, out, err, elapsed, anomalies,

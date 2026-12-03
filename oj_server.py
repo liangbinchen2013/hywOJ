@@ -187,7 +187,8 @@ label{display:block;margin:10px 0 5px;font-weight:600;color:#475569;font-size:14
 .st{font-weight:700;padding:2px 8px;border-radius:4px;font-size:13px}
 .st.AC{color:#1f7a45} .st.WA{color:#b3253f} .st.TLE{color:#c2760b}
 .st.CE{color:#8e24aa} .st.RE{color:#d32f2f} .st.OLE{color:#b26a00} .st.PENDING{color:#64748b}
-pre{background:#0f1b2d;color:rgba(47,109,181,.10);padding:13px;border-radius:6px;overflow-x:auto;font-size:13px;line-height:1.5}
+.st.CANCELLED{color:#64748b;background:rgba(100,116,139,.12);border-radius:4px}
+pre{background:#0f1b2d;color:#dbe6f5;padding:13px;border-radius:6px;overflow-x:auto;font-size:13px;line-height:1.5}
 .desc{margin:8px 0}
 .meta{color:#64748b;font-size:13px}
 .hero{text-align:center;padding:44px 20px}
@@ -541,6 +542,67 @@ pre{border-radius:var(--ui-radius); background:#0f1b2d}
 *::-webkit-scrollbar-thumb:hover{background:rgba(47,109,181,.38);background-clip:content-box}
 pre{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;
   border:1px solid rgba(47,109,181,.16)}
+/* ===== 三栏布局：左侧导航 + 主内容 + 右侧信息栏 ===== */
+header{height:56px; gap:14px}
+header .brand{font-size:19px}
+.topsearch{display:flex; flex:1; max-width:380px; margin-left:8px}
+.topsearch input{height:34px; border-radius:999px; padding:0 14px; font-size:13px;
+  background:rgba(47,109,181,.05); border:1px solid var(--ui-border)}
+.topsearch input:focus{outline:none; border-color:var(--ui-primary); background:#fff;
+  box-shadow:0 0 0 4px rgba(47,109,181,.10)}
+.menu-btn{display:none; align-items:center; justify-content:center; width:34px; height:34px;
+  border:1px solid var(--ui-border); background:#fff; border-radius:8px; color:var(--ui-ink); cursor:pointer}
+.shell{display:grid; grid-template-columns:212px minmax(0,1fr) 284px; gap:20px;
+  max-width:1440px; margin:20px auto 44px; padding:0 20px; align-items:start}
+.side{position:sticky; top:74px; background:#fff; border:1px solid var(--ui-border);
+  border-radius:12px; padding:10px 8px; box-shadow:var(--ui-shadow);
+  max-height:calc(100vh - 96px); overflow:auto}
+.side .grp{margin-bottom:4px}
+.side .grp+.grp{border-top:1px solid var(--ui-border); padding-top:6px; margin-top:6px}
+.side .grp-t{padding:8px 10px 4px; font-size:11px; color:#94a3b8; letter-spacing:.08em}
+.side a{display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:8px;
+  color:#334155; font-size:14px; text-decoration:none; transition:background .12s ease,color .12s ease}
+.side a:hover{background:rgba(47,109,181,.07); color:var(--ui-primary); text-decoration:none}
+.side a.sel{background:rgba(47,109,181,.12); color:#1f4f8f; font-weight:600}
+.side a svg{flex:none; opacity:.75}
+.side a.sel svg{opacity:1}
+.side .dot{margin-left:auto; background:#e0566b; color:#fff; font-size:11px; line-height:16px;
+  padding:0 6px; border-radius:9px}
+.shell.norail{grid-template-columns:212px minmax(0,1fr)}
+.main{min-width:0}
+.main>h1:first-child{margin-top:2px}
+.rail{position:sticky; top:74px; display:flex; flex-direction:column; gap:12px}
+.rcard{background:#fff; border:1px solid var(--ui-border); border-radius:12px;
+  padding:14px 16px; box-shadow:var(--ui-shadow); font-size:13px}
+.rcard h4{font-size:11px; color:#94a3b8; font-weight:600; letter-spacing:.08em;
+  margin:0 0 10px; text-transform:uppercase}
+.rcard .me{display:flex; gap:10px; align-items:center}
+.rcard .avatar{width:42px; height:42px; border-radius:50%; flex:none; color:#fff; font-weight:700;
+  display:flex; align-items:center; justify-content:center;
+  background:linear-gradient(135deg,#2f6db5,#6ba3de)}
+.rcard .me b{display:block; font-size:14px; color:var(--ui-ink)}
+.rcard .links{display:flex; flex-wrap:wrap; gap:6px; margin-top:12px}
+.rcard .links a{background:rgba(47,109,181,.07); border-radius:999px; padding:4px 10px;
+  font-size:12px; color:#334155}
+.rcard .links a:hover{background:rgba(47,109,181,.14); text-decoration:none}
+.rcard .kvs{display:flex; justify-content:space-between; padding:5px 0; color:#475569}
+.rcard .kvs b{color:var(--ui-ink)}
+.rcard .kvs+.kvs{border-top:1px dashed rgba(47,109,181,.10)}
+.rcard .notice{display:block; padding:5px 0; color:#334155; line-height:1.5}
+.rcard .notice:hover{color:var(--ui-primary)}
+@media(max-width:1280px){
+  .shell{grid-template-columns:204px minmax(0,1fr)}
+  .rail{display:none}
+}
+@media(max-width:900px){
+  header{flex-wrap:nowrap; padding:0 12px}
+  .menu-btn{display:inline-flex}
+  .shell{grid-template-columns:minmax(0,1fr); padding:0 12px; margin-top:12px}
+  .side{position:fixed; left:0; top:56px; bottom:0; width:232px; z-index:70; border-radius:0;
+    max-height:none; transform:translateX(-102%); transition:transform .2s ease}
+  body.nav-open .side{transform:none; box-shadow:0 12px 40px rgba(16,35,63,.18)}
+  body.nav-open::after{content:''; position:fixed; inset:56px 0 0; background:rgba(16,35,63,.22); z-index:65}
+}
 """
 
 # 多组样例的增删脚本（创建/编辑题目共用）
@@ -673,51 +735,178 @@ PAGE_SIZE = 50  # 列表默认每页条数（题库/比赛/记录/讨论/管理�
 MAX_CONTEST_PROBLEMS = 26  # 普通用户单场比赛最多添加的赛题数（管理权限不限）
 
 
-def page(title, body, user=None, active="", extra_head="", extra_script=""):
-    nav = [("/", "首页", "home"), ("/problems", "题库", "problems"),
-           ("/lists", "题单", "lists"), ("/contests", "比赛", "contests"),
-           ("/articles", "专栏", "articles"),
-           ("/discuss", "讨论", "discuss"), ("/tickets", "工单", "tickets"),
-           ("/submit", "提交", "submit"), ("/submissions", "记录", "submissions"),
-           ("/guzhi", "估值", "guzhi")]
-    if core.has_any_perm(user):
-        nav.append(("/manage", "管理", "manage"))
-    nav_html = "".join(f'<a href="{u}" class="nav-item {"sel" if active==k else ""}">{n}</a>' for u, n, k in nav)
+_ICONS = {
+    "home": '<path d="M3 10.6 12 3l9 7.6"/><path d="M5 9.6V21h14V9.6"/>',
+    "book": '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>'
+            '<path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>',
+    "list": '<path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4" cy="6" r="1.2"/>'
+            '<circle cx="4" cy="12" r="1.2"/><circle cx="4" cy="18" r="1.2"/>',
+    "flag": '<path d="M5 21V4"/><path d="M5 4h11l-1.6 4L16 12H5"/>',
+    "file": '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/>'
+            '<path d="M14 3v5h5"/><path d="M9 13h6M9 17h6"/>',
+    "msg": '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 21l1.9-5.4A8 8 0 1 1 21 12z"/>',
+    "inbox": '<path d="M22 12h-6l-2 3h-4l-2-3H2"/>'
+             '<path d="M5.5 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.8 4H7.2'
+             'a2 2 0 0 0-1.7 1.1z"/>',
+    "code": '<path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/>',
+    "clock": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    "chart": '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+    "bell": '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/>'
+            '<path d="M13.7 21a2 2 0 0 1-3.4 0"/>',
+    "gear": '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>'
+            '<path d="m4.9 4.9 2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/>',
+    "shield": '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+    "user": '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+}
+
+
+def _icon(name, size=18):
+    return ('<svg width="%d" height="%d" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+            'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">%s</svg>'
+            % (size, size, _ICONS.get(name, "")))
+
+
+_SITE_CACHE = {"t": 0.0, "d": None}
+
+
+def site_stats():
+    """右栏站点数据（30 秒缓存，避免每页都查库）。"""
+    now = time.time()
+    if _SITE_CACHE["d"] is not None and now - _SITE_CACHE["t"] < 30:
+        return _SITE_CACHE["d"]
+    d = {"problems": 0, "users": 0, "submissions": 0, "notice": None}
+    try:
+        conn = core.db()
+        d["problems"] = conn.execute("SELECT COUNT(*) FROM problems").fetchone()[0]
+        d["users"] = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        d["submissions"] = conn.execute("SELECT COUNT(*) FROM submissions").fetchone()[0]
+        row = conn.execute("SELECT id,title FROM discussions WHERE board='notice' "
+                           "ORDER BY id DESC LIMIT 1").fetchone()
+        if row:
+            d["notice"] = (row[0], row[1])
+        conn.close()
+    except Exception:
+        pass
+    _SITE_CACHE.update(t=now, d=d)
+    return d
+
+
+def _right_rail(user):
+    """右侧信息栏：用户卡 + 快捷入口 + 站点数据 + 最新公告（洛谷式）。"""
+    st = site_stats()
     if user:
-        unread = core.unread_count(user["uid"])
-        badge = (f'<span class="nav-dot">{unread if unread < 100 else "99+"}</span>' if unread else "")
-        nav_html += (f'<a href="/notifications" class="nav-item {"sel" if active=="notify" else ""}">'
-                     f'通知{badge}</a>')
+        uname = esc(user["username"])
+        uc = core.user_name_class(user["uid"])
+        if uc:
+            uname = '<span class="%s">%s</span>' % (uc, uname)
+        info = core.get_user(user["uid"]) or {}
+        head = ('<div class="me"><div class="avatar">%s</div><div><b><a href="/user/%s">%s</a></b>'
+                '<div class="meta">UID %s</div></div></div>'
+                % (esc((user["username"] or "?")[:1].upper()), user["uid"], uname, user["uid"]))
+        head += ('<div class="kvs"><span>Rating</span><b>%s</b></div>'
+                 '<div class="kvs"><span>信用分</span><b>%s</b></div>'
+                 % (info.get("rating", 1500), info.get("credit", 100)))
+        links = ('<div class="links"><a href="/submissions">我的提交</a>'
+                 '<a href="/articles?uid=%s">我的专栏</a><a href="/tickets">我的工单</a>'
+                 '<a href="/notifications">通知</a><a href="/settings">设置</a></div>' % user["uid"])
+        user_card = '<div class="rcard"><h4>我的</h4>' + head + links + '</div>'
+    else:
+        user_card = ('<div class="rcard"><h4>还没有登录</h4>'
+                     '<p class="meta">登录后可以提交代码、写题解、参加比赛。</p>'
+                     '<div class="links"><a href="/login">登录</a><a href="/register">注册</a></div></div>')
+    stat_card = ('<div class="rcard"><h4>站点数据</h4>'
+                 '<div class="kvs"><span>题目</span><b>%d</b></div>'
+                 '<div class="kvs"><span>用户</span><b>%d</b></div>'
+                 '<div class="kvs"><span>提交</span><b>%d</b></div></div>'
+                 % (st["problems"], st["users"], st["submissions"]))
+    notice_card = ""
+    if st.get("notice"):
+        nid, ntitle = st["notice"]
+        notice_card = ('<div class="rcard"><h4>最新公告</h4>'
+                       '<a class="notice" href="/discuss/%s">%s</a></div>' % (nid, esc(ntitle)))
+    return '<aside class="rail">' + user_card + stat_card + notice_card + '</aside>'
+
+
+def page(title, body, user=None, active="", extra_head="", extra_script="", rail=True):
+    groups = [
+        ("", [("/", "主页", "home", "home"), ("/problems", "题库", "problems", "book"),
+              ("/lists", "题单", "lists", "list"), ("/contests", "比赛", "contests", "flag")]),
+        ("社区", [("/articles", "专栏", "articles", "file"), ("/discuss", "讨论", "discuss", "msg"),
+                ("/tickets", "工单", "tickets", "inbox")]),
+        ("练习", [("/submit", "提交", "submit", "code"), ("/submissions", "记录", "submissions", "clock"),
+                ("/guzhi", "估值", "guzhi", "chart")]),
+    ]
+    account = []
+    unread = core.unread_count(user["uid"]) if user else 0
+    if user:
+        account.append(("/notifications", "通知", "notify", "bell", unread))
+        account.append(("/user/%s" % user["uid"], "个人主页", "me", "user", 0))
+        account.append(("/settings", "设置", "settings", "gear", 0))
+    if core.has_any_perm(user):
+        account.append(("/manage", "管理面板", "manage", "shield", 0))
+    if account:
+        groups.append(("账户", account))
+
+    side_html = ""
+    for gname, items in groups:
+        inner = ""
+        for it in items:
+            url, label, key, icon = it[0], it[1], it[2], it[3]
+            badge = ""
+            if len(it) > 4 and it[4]:
+                badge = '<span class="dot">%s</span>' % (it[4] if it[4] < 100 else "99+")
+            sel = " sel" if active == key else ""
+            inner += ('<a class="%s" href="%s">%s<span>%s</span>%s</a>'
+                      % (sel.strip(), url, _icon(icon), label, badge))
+        if gname:
+            inner = '<div class="grp-t">%s</div>' % gname + inner
+        side_html += '<div class="grp">%s</div>' % inner
+    side = '<aside class="side" id="side">%s</aside>' % side_html
+
     if user:
         uc = core.user_name_class(user["uid"])
-        uname = (f'<span class="{uc}">{esc(user["username"])}</span>' if uc
-                 else esc(user["username"]))
-        user_html = f'<div class="user-area"><span class="uid-badge">UID {user["uid"]}</span>'
-        user_html += f'<a href="/user/{user["uid"]}">{uname}</a>'
-        user_html += '<a href="/settings">设置</a>'
-        user_html += '<a href="/logout">登出</a></div>'
+        uname = ('<span class="%s">%s</span>' % (uc, esc(user["username"]))
+                 if uc else esc(user["username"]))
+        badge = ('<span class="nav-dot">%s</span>' % (unread if unread < 100 else "99+")) if unread else ""
+        user_html = ('<div class="user-area"><span class="uid-badge">UID %s</span>'
+                     '<a href="/notifications" title="通知">%s%s</a>'
+                     '<a href="/user/%s">%s</a><a href="/settings">设置</a>'
+                     '<a href="/logout">登出</a></div>'
+                     % (user["uid"], _icon("bell", 17), badge, user["uid"], uname))
     else:
-        user_html = '<div class="user-area"><a href="/login">登录</a><a href="/register">注册</a></div>'
-    return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+        user_html = ('<div class="user-area"><a href="/login">登录</a>'
+                     '<a href="/register">注册</a></div>')
+    rail_html = _right_rail(user) if rail else ""
+    shell_cls = "shell" if rail else "shell norail"
+    return """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)} - hywOJ</title>{CDN_KATEX_CSS}{extra_head}
-<style>{CSS}</style></head><body>
-<header><a class="brand" href="/">hyw<span>OJ</span></a><nav>{nav_html}</nav>{user_html}</header>
-<div class="wrap">{body}</div>{CDN_KATEX_JS}{CQQ_SCRIPT}{extra_script}
+<title>%s - hywOJ</title>%s%s
+<style>%s</style></head><body>
+<header><button class="menu-btn" onclick="document.body.classList.toggle('nav-open')"
+  aria-label="菜单"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+  stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+</button><a class="brand" href="/">hyw<span>OJ</span></a>
+<form class="topsearch" action="/problems" method="get">
+<input name="q" placeholder="搜索题目 / 编号 / 标签" aria-label="搜索">
+</form>%s</header>
+<div class="%s">%s<main class="main">%s</main>%s</div>%s%s%s
 <script>
-function __renderMath(){{
-  if(typeof renderMathInElement!=='function'){{setTimeout(__renderMath,100);return;}}
-  document.querySelectorAll('.math-inline,.math-block').forEach(function(el){{
-    try{{renderMathInElement(el,{{delimiters:[
-      {{left:'$$',right:'$$',display:true}},{{left:'$',right:'$',display:false}}
-    ]}});}}catch(e){{}}
-  }});
-}}
-if(document.readyState==='loading'){{document.addEventListener('DOMContentLoaded',__renderMath);}}
-else{{__renderMath();}}
-</script></body></html>"""
-
-
+document.addEventListener('click',function(e){
+  if(e.target.closest('.side')||e.target.closest('.menu-btn')) return;
+  document.body.classList.remove('nav-open');
+});
+function __renderMath(){
+  if(typeof renderMathInElement!=='function'){setTimeout(__renderMath,100);return;}
+  document.querySelectorAll('.math-inline,.math-block').forEach(function(el){
+    try{renderMathInElement(el,{delimiters:[
+      {left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false}
+    ]});}catch(e){}
+  });
+}
+if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',__renderMath);}
+else{__renderMath();}
+</script></body></html>""" % (esc(title), CDN_KATEX_CSS, extra_head, CSS, user_html,
+                              shell_cls, side, body, rail_html, CDN_KATEX_JS, CQQ_SCRIPT, extra_script)
 def redirect(loc):
     return ("", [("Location", loc)])
 
@@ -981,16 +1170,21 @@ class Handler(BaseHTTPRequestHandler):
         return (f'<div class="rulebox"><b>赛制：{esc(core.RULE_LABELS[r])}</b> · '
                 f'{esc(core.RULE_DESC[r])}{esc(more)}</div>')
 
+    def st_badge(self, status):
+        """状态徽章：CANCELLED 之类显示中文。"""
+        st = status or ""
+        return f'<span class="st {st}">{esc(core.status_text(st))}</span>'
+
     def score_cell_text(self, ct, s_row, user, c=None):
         """按赛制脱敏后的 (状态 HTML, 得分文本)。用于结果页与记录列表。"""
         cid = int(s_row["contest_id"] or 0)
         if not cid:
-            return (f'<span class="st {s_row["status"]}">{s_row["status"]}</span>', str(s_row["score"]))
+            return (self.st_badge(s_row["status"]), str(s_row["score"]))
         ctrow = ct
         if ctrow is None and c is not None:
             ctrow = c.execute("SELECT * FROM contests WHERE id=?", (cid,)).fetchone()
         if ctrow is None:
-            return (f'<span class="st {s_row["status"]}">{s_row["status"]}</span>', str(s_row["score"]))
+            return (self.st_badge(s_row["status"]), str(s_row["score"]))
         stt = core.contest_settings(ctrow)
         if not core.contest_score_visible(ctrow, user):
             return '<span class="st PENDING">已评测</span>', "—"
@@ -1003,7 +1197,7 @@ class Handler(BaseHTTPRequestHandler):
             val = core._sub_effective(s_row, full)
         except Exception:
             val = s_row["score"]
-        return (f'<span class="st {s_row["status"]}">{s_row["status"]}</span>', str(val))
+        return (self.st_badge(s_row["status"]), str(val))
 
     def hidden_404(self, user, what="内容"):
         """隐藏域内容对非管理员统一回 404，不泄露存在性。"""
@@ -2112,6 +2306,9 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
             tl = cfg.get("time_limit", 1000)
             ml = cfg.get("memory_limit", 256 * core.MB)
             cq = f"&contest={contest_id}" if contest_id else ""
+            paused_msg = core.judge_block_reason(pid, contest_id)
+            paused_box = (f'<div class="warnbox"><b>评测已暂停：</b>{esc(paused_msg)}</div>'
+                          if paused_msg else "")
             # tab 栏：题目 / 提交（核心），其余次要
             tabs = f"""<div class="tabs"><a class="tab {'sel' if tab!='submit' else ''}" href="/problem/{pid}?tab=problem{cq}">题目</a>
 <a class="tab {'sel' if tab=='submit' else ''}" href="/problem/{pid}?tab=submit{cq}">提交</a>
@@ -2122,12 +2319,13 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
             if tab == "submit":
                 langs = "".join(f'<option value="{k}">{v["name"]}</option>' for k, v in core.LANGS.items())
                 submit_body = f"""<div class="card" style="max-width:820px"><h2>提交代码 · {pid}. {esc(title)}</h2>
+{paused_box}
 <form method="post" action="/submit">
 <input type="hidden" name="problem_id" value="{pid}">
 <input type="hidden" name="contest_id" value="{contest_id}">
 <label>语言</label><select name="language">{langs}</select>
 <label>代码</label><textarea name="code" rows="18" placeholder="粘贴代码，或使用半屏 IDE..."></textarea>
-<div style="margin-top:14px"><button class="btn" type="submit">提交评测</button></div></form></div>"""
+<div style="margin-top:14px"><button class="btn" type="submit" {'disabled' if paused_msg else ''}>{'评测已暂停' if paused_msg else '提交评测'}</button></div></form></div>"""
                 conn.close()
                 return self.send(200, page("提交", tabs + submit_body, user, "problems"))
             sample = ""
@@ -2411,7 +2609,7 @@ document.getElementById('submitBtn').onclick=function(){
 };
 </script>"""
             conn.close()
-            return self.send(200, page("IDE", body, user, "", head, script))
+            return self.send(200, page("IDE", body, user, "", head, script, rail=False))
 
         if path == "/submit":
             pid = self.params().get("problem_id", "")
@@ -2793,7 +2991,7 @@ document.getElementById('submitBtn').onclick=function(){
                 cs = core.contest_settings(ctrow)
                 hide_detail = (not core.contest_score_visible(ctrow, user)) or cs["rule"] == "icpc"
             else:
-                st_html, score_txt = f'<span class="st {st}">{st}</span>', str(s["score"])
+                st_html, score_txt = self.st_badge(st), str(s["score"])
                 hide_detail = False
             if hide_detail:
                 detail_html = ('<div class="warnbox">该赛制在比赛进行中不公开分数与测试点详情，'
@@ -2811,7 +3009,7 @@ document.getElementById('submitBtn').onclick=function(){
                         line, col, exp_s, got_s = _first_diff(r.get("expected", ""), r.get("got", ""))
                         extra = (f"<p class='meta'>第 {line} 行第 {col} 列：期望 <code>{esc(exp_s)}</code>，"
                                  f"实际 <code>{esc(got_s)}</code></p>")
-                    detail_html += f"""<h3>测试点 {r['case']} · <span class="st {r['status']}">{r['status']}</span> · {r.get('score',0)}分 · {r.get('runtime',0)}ms</h3>{extra}"""
+                    detail_html += f"""<h3>测试点 {r['case']} · <span class="st {r['status']}">{esc(core.status_text(r['status']))}</span> · {r.get('score',0)}分 · {r.get('runtime',0)}ms</h3>{extra}"""
                 if detail.get("text"):
                     detail_html += f"<pre>{esc(detail['text'])}</pre>"
             # 从用户文件夹读取代码
@@ -3327,6 +3525,57 @@ document.getElementById('submitBtn').onclick=function(){
                        '（含时间/提交号/uid/用户名），该次评测直接判 RE。</p>'
                        + (f'<table><tr><th>时间</th><th>类型</th><th>提交</th><th>用户</th><th>详情</th></tr>'
                           f'{an_rows}</table>' if an_rows else '<p class="meta">暂无异常记录。</p>'))
+            judge_card = ""
+            if P["submit"]:
+                running = core.running_judges()
+                run_rows = "".join(
+                    f'<tr><td>#{sid}</td><td class="meta">{n} 个容器</td><td>'
+                    f'<form class="inline" method="post" action="/admin/judge_stop">'
+                    f'<input type="hidden" name="sid" value="{sid}">'
+                    f'<button class="btn red sm" type="submit">停止</button></form></td></tr>'
+                    for sid, n in sorted(running.items()))
+                gp = core.judge_globally_paused()
+                paused_probs = c.execute(
+                    "SELECT id,title FROM problems WHERE COALESCE(judge_paused,0)=1 ORDER BY id").fetchall()
+                paused_cts = c.execute(
+                    "SELECT id,title FROM contests WHERE COALESCE(judge_paused,0)=1 ORDER BY id").fetchall()
+                paused_rows = ""
+                for r_ in paused_probs:
+                    paused_rows += (f'<tr><td>题目 #{r_["id"]}</td><td>{esc(r_["title"])}</td><td>'
+                                    f'<form class="inline" method="post" action="/admin/judge_pause">'
+                                    f'<input type="hidden" name="scope" value="problem">'
+                                    f'<input type="hidden" name="target" value="{r_["id"]}">'
+                                    f'<input type="hidden" name="on" value="0">'
+                                    f'<button class="btn sm" type="submit">恢复</button></form></td></tr>')
+                for r_ in paused_cts:
+                    paused_rows += (f'<tr><td>比赛 #{r_["id"]}</td><td>{esc(r_["title"])}</td><td>'
+                                    f'<form class="inline" method="post" action="/admin/judge_pause">'
+                                    f'<input type="hidden" name="scope" value="contest">'
+                                    f'<input type="hidden" name="target" value="{r_["id"]}">'
+                                    f'<input type="hidden" name="on" value="0">'
+                                    f'<button class="btn sm" type="submit">恢复</button></form></td></tr>')
+                judge_card = f"""<div class="card"><h2>评测控制</h2>
+<p class="meta">评测压力大时可以暂停接收新提交（全站 / 单题 / 单场比赛），并强制停掉正在跑的评测。
+被停止的提交记为 <span class="st CANCELLED">已中止</span>，不给分、不计入通过。</p>
+<div class="rulebox" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+<b>全站：</b>{'<span class="st CANCELLED">已暂停</span>' if gp else '<span class="st AC">正常</span>'}
+<form class="inline" method="post" action="/admin/judge_pause">
+<input type="hidden" name="scope" value="global"><input type="hidden" name="on" value="{'0' if gp else '1'}">
+<button class="btn sm" type="submit">{'恢复全站评测' if gp else '暂停全站评测'}</button></form>
+<span class="meta">｜ 正在评测：{len(running)} 个提交</span>
+<form class="inline" method="post" action="/admin/judge_stop"
+      onsubmit="return confirm('强制停止所有正在运行的评测？')">
+<button class="btn red sm" type="submit">强制停止全部</button></form></div>
+<form method="post" action="/admin/judge_pause" class="row" style="align-items:end;margin-top:10px">
+<div><label>范围</label><select name="scope"><option value="problem">按题目</option><option value="contest">按比赛</option></select></div>
+<div><label>编号</label><input name="target" type="number" min="1" required placeholder="题目 / 比赛 ID"></div>
+<div><label>操作</label><select name="on"><option value="1">暂停评测</option><option value="0">恢复评测</option></select></div>
+<div style="flex:0 0 auto"><button class="btn sm" type="submit">执行</button></div>
+</form>
+{f'<table style="margin-top:10px"><tr><th>对象</th><th>名称</th><th>操作</th></tr>{paused_rows}</table>' if paused_rows else '<p class="meta" style="margin-top:8px">当前没有按题/按比赛暂停的对象。</p>'}
+{f'<table style="margin-top:10px"><tr><th>正在评测的提交</th><th>容器</th><th>操作</th></tr>{run_rows}</table>' if run_rows else ''}
+</div>"""
+
             sandbox_card = (f'<div class="card"><h2>评测沙箱</h2>'
                             f'<p class="meta">{sb_state}</p>'
                             f'<form method="post" action="/admin/sandbox_test" style="display:inline">'
@@ -3336,7 +3585,7 @@ document.getElementById('submitBtn').onclick=function(){
                             f'{an_html}</div>')
 
             body = f"""<h1>管理面板</h1>{flash}{job_html}{perm_card}
-{rejudge_card}{prob_card}{ct_card}{rating_card}{discuss_card}{solution_card}{ticket_card}{user_card}{punish_card}{sandbox_card}
+{rejudge_card}{judge_card}{prob_card}{ct_card}{rating_card}{discuss_card}{solution_card}{ticket_card}{user_card}{punish_card}{sandbox_card}
 <div class="warnbox">删除题目会连带删除该题的所有提交记录与文件，且不可恢复；建议先拍快照。封禁（含注销）只打标记并清除该用户会话，<b>不删除任何信息</b>；非管理员看到的署名统一为「封禁用户」，UID 永久保留不复用，可随时解封恢复。
 <b>禁言</b>只是禁止其发布讨论与普通工单（仍可提交权限变更工单申请解除，且同时只能有一个处理中的工单），不影响浏览、提交与评测。
 <b>处罚</b>用于标记作弊者：用户名全站显示为棕名、扣除信用分（0~100）、咕值中的基础信用项归零，并记录与通知本人；可多次处罚叠加扣分，也可撤销（解除棕名、信用分恢复满分，历史记录保留）。超级管理员与管理员账号不可被处罚。拥有任一管理权限的用户全站署名显示为<span class="name-admin">紫名</span>。</div>"""
@@ -4006,6 +4255,10 @@ setInterval(function(){
             if self.is_public() and not user:
                 return self.send(403, json.dumps({"output": "公网模式需登录后自测"}),
                                  "application/json; charset=utf-8")
+            if core.judge_globally_paused():
+                return self.send(200, json.dumps({"output": "站点已暂停评测，请稍后再试"},
+                                                 ensure_ascii=False),
+                                 "application/json; charset=utf-8")
             p = self.params()
             code, lang = p.get("code", ""), p.get("language", p.get("lang", "cpp14"))
             safe, reason = core.check_code_safety(code, lang)
@@ -4107,6 +4360,14 @@ setInterval(function(){
                         '<div class="err">该题已锁题，本场比赛内不能再提交。</div>'
                         f'<div class="card"><a href="/problem/{pid}?contest={contest_id}">返回题目</a></div>',
                         user, "problems"))
+            blocked = core.judge_block_reason(pid, contest_id)
+            if blocked:
+                conn.close()
+                return self.send(200, page("评测已暂停",
+                    f'<div class="err">{esc(blocked)}</div>'
+                    f'<div class="card"><p class="meta">评测恢复后可以重新提交，本次不会产生提交记录。</p>'
+                    f'<a class="btn grey sm" href="/problem/{pid}">返回题目</a></div>',
+                    user, "problems"))
             cur = c.execute("""INSERT INTO submissions (uid,username,problem_id,contest_id,language,status,vp)
                 VALUES (?,?,?,?,?,'PENDING',?)""", (user["uid"], user["username"], pid, contest_id, lang, vp_sid))
             sid = cur.lastrowid
@@ -4369,7 +4630,7 @@ setInterval(function(){
                        "/admin/rejudge_contest", "/admin/rejudge_all", "/admin/set_domain",
                        "/admin/set_perms", "/admin/mute_user", "/admin/unmute_user",
                        "/admin/punish_user", "/admin/unpunish_user", "/admin/sandbox_test",
-                       "/admin/sandbox_bench")
+                       "/admin/sandbox_bench", "/admin/judge_pause", "/admin/judge_stop")
         if path in ADMIN_POSTS:
             if self.need_login(user):
                 return
@@ -4382,7 +4643,8 @@ setInterval(function(){
                      "/admin/rejudge_one": "submit", "/admin/rejudge_problem": "submit",
                      "/admin/rejudge_contest": "submit", "/admin/rejudge_all": "submit",
                      "/admin/set_perms": "SUPER", "/admin/sandbox_test": "SUPER",
-                     "/admin/sandbox_bench": "SUPER"}
+                     "/admin/sandbox_bench": "SUPER",
+                     "/admin/judge_pause": "submit", "/admin/judge_stop": "submit"}
             need = _NEED.get(path)
             if need == "SUPER":
                 if user["uid"] != 1:
@@ -4420,6 +4682,41 @@ setInterval(function(){
                       else core.set_contest_domain(int(ident), d))
                 return self.send(303, "", headers=[("Location", "/manage?msg=" +
                                                    urllib.parse.quote("已设为「" + core.DOMAIN_LABELS[nd] + "」域"))])
+
+            if path == "/admin/judge_pause":
+                scope = p.get("scope", "")
+                on = str(p.get("on", "0")) == "1"
+                try:
+                    target = int(p.get("target", 0) or 0)
+                except ValueError:
+                    target = 0
+                if scope == "global":
+                    core.set_judge_global_paused(on)
+                    msg = "已暂停全站评测" if on else "已恢复全站评测"
+                elif scope == "problem" and target:
+                    core.set_problem_judge_paused(target, on)
+                    msg = "题目 #%d 评测已%s" % (target, "暂停" if on else "恢复")
+                elif scope == "contest" and target:
+                    core.set_contest_judge_paused(target, on)
+                    msg = "比赛 #%d 评测已%s" % (target, "暂停" if on else "恢复")
+                else:
+                    msg = "参数不正确"
+                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                                                   urllib.parse.quote(msg))])
+
+            if path == "/admin/judge_stop":
+                try:
+                    stop_sid = int(p.get("sid", 0) or 0)
+                except ValueError:
+                    stop_sid = 0
+                if stop_sid > 0:
+                    killed = core.cancel_judge(stop_sid)
+                    msg = "已停止提交 #%d 的评测（结束 %d 个容器）" % (stop_sid, killed)
+                else:
+                    killed = core.cancel_all_judges()
+                    msg = "已停止全部运行中的评测（结束 %d 个容器）" % killed
+                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                                                   urllib.parse.quote(msg))])
 
             if path == "/admin/sandbox_test":
                 r = core.sandbox_selftest()
