@@ -169,7 +169,7 @@ h3{font-size:16px;margin:12px 0 6px;color:#152b46}
 a{color:#2f6db5;text-decoration:none} a:hover{text-decoration:underline}
 table{width:100%;border-collapse:collapse;font-size:14px}
 th,td{padding:9px 11px;text-align:left;border-bottom:1px solid rgba(47,109,181,.10)}
-th{background:rgba(47,109,181,.06);color:#475569;font-weight:600}
+th{background:rgba(47,109,181,.06);color:#475569;font-weight:600;white-space:nowrap}
 tr:hover td{background:rgba(47,109,181,.04)}
 .btn{display:inline-block;background:#2f6db5;color:#fff;border:none;padding:9px 18px;border-radius:6px;cursor:pointer;font-size:14px;text-decoration:none}
 .btn:hover{background:#1f4f8f;text-decoration:none}
