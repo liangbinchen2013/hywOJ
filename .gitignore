@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.db
+data/*
+!data/.gitkeep
+run/*
+!run/.gitkeep
+toolchain/++g
+toolchain/++g.exe
+toolchain/ojruns
+toolchain/ojruns.exe
+data/sandbox_anomalies.log
+.venv/

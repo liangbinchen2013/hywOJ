@@ -1,0 +1,140 @@
+# hywOJ
+
+一个自制的在线评测系统（Online Judge），纯 Python 标准库实现，零第三方依赖。  
+包含题库、比赛（7 种赛制）、Rating、讨论区、专栏题解、工单、通知、管理面板等功能，  
+并在 Linux 上把每一次评测都关进 **bubblewrap 沙箱**运行。
+
+> 本仓库是**纯净版**：不含任何用户、题目、比赛等数据，数据库在首次启动时自动创建。  
+> 第一个注册的账号即获得 `uid=1`，自动成为**超级管理员**。
+
+
+
+---
+
+## 功能一览
+
+| 模块     | 说明                                                                           |
+| ------ | ---------------------------------------------------------------------------- |
+| 题库     | 题目文件化存储（`data/problems/<id>/`），支持标签库、难度八档、公开/隐藏域、多组样例（题面左右并排展示）、创建后上传 zip 覆盖测试数据 |
+| 评测     | C++14 / Python 3 / ++C(cqq)；逐测试点计分、子任务、时间·内存限制                               |
+| 沙箱     | 编译与运行都在 bubblewrap 容器内：独立 namespace、无网络、无特权、只读系统盘                            |
+| 比赛     | IOI / OI / ICPC / 洛谷 / AtCoder / Codeforces / IOI 严格 共 7 种赛制，实时榜单、封榜、Hack、VP |
+| Rating | 赛后自动按 Elo 结算，无需人工审批                                                          |
+| 半屏 IDE | 左侧完整题面（含数据范围与样例）+ 右侧编辑器，可快速自测                                                |
+| 社区     | 讨论区（站务/学术/题目）、专栏（题解、游记…）、工单、`@` 通知、禁言、处罚（棕名）                                 |
+| 管理     | 细粒度权限（题目/比赛/讨论/工单&用户/题解审核/提交）、批量重测、域控制                                       |
+
+## 目录结构
+
+```
+oj_server.py      HTTP 服务、路由、页面渲染
+oj_core.py        数据层（SQLite + 题目文件）、评测引擎、Markdown 渲染
+oj_sandbox.py     评测沙箱（bubblewrap）
+static/           CodeMirror、KaTeX 等前端资源
+toolchain/        ++C(cqq) 编译器源码（Linux 下由 deploy.sh 编译）
+data/             运行时数据（数据库、题目、用户），已在 .gitignore 中忽略
+run/              评测临时工作目录
+```
+
+## 快速开始
+
+### Linux（推荐）
+
+```bash
+bash deploy.sh          # 安装 g++ / python3 / bubblewrap，编译 ++C，自检三种语言与沙箱
+python3 oj_server.py    # 默认监听 0.0.0.0:8000，可用 HYWOJ_PORT=9000 改端口
+```
+
+题目数据 zip 默认单次上传上限 256 MB（`HYWOJ_MAX_UPLOAD_MB` 可调），zip 内单个文件 ≤ 256 MB、
+解压后总量 ≤ 1 GB。浏览器会把超过 8 MB 的包自动切成 8 MB 分片上传（`/upload/begin|chunk|finish`），
+所以即使前面挂了 nginx 或 Cloudflare 这类有单请求体积上限的网关，也能传上百 MB 的数据包；
+nginx 的 `client_max_body_size` 设成不小于 8m 即可正常分片。
+
+`deploy.sh` 也可以生成 systemd 单元，方便常驻：
+
+```bash
+sudo cp hywoj.service /etc/systemd/system/ && sudo systemctl enable --now hywoj
+```
+
+### Windows
+
+```bat
+:: 需要 Python 3.10+ 与 MinGW-w64 g++（支持 __int128 的 64 位目标）
+start_oj.bat
+```
+
+或直接 `python oj_server.py`。Windows 下没有 bubblewrap，评测会退化为直接运行  
+（仅建议用于本地开发，**不要**把这样的实例暴露到公网）。
+
+### 首次登录
+
+打开 <http://127.0.0.1:8000/> → 注册。**第一个注册的账号就是超级管理员**，  
+之后可在「管理面板 → 权限分配」给其他人授予题目/比赛/讨论/工单/题解/提交等权限。
+
+## 评测沙箱
+
+每个测试点的编译与运行都在独立的 bubblewrap 容器里执行：
+
+- `--unshare-all`：user / pid / net / ipc / uts / cgroup / mount 全部隔离
+- 容器内只挂载题目工作目录（编译可写、运行只读）与只读的系统目录，  
+  **看不到 OJ 源码、数据库、其它用户数据**
+- `no_new_privs`：setuid、sudo 等提权手段全部失效
+- 无网络（独立 network namespace），fork 出来的进程随容器一起被内核回收
+- rlimit 限制地址空间、CPU 时间、进程数、单文件大小
+
+安装与自检：
+
+```bash
+sudo apt install -y bubblewrap
+python3 oj_sandbox.py     # 打印后端信息并跑一次自检
+```
+
+### 异常取证
+
+沙箱不只是隔离，还会盯着里面的行为：
+
+- `toolchain/ojruns`（seccomp，`deploy.sh` 自动编译）会在 exec 提交程序前装一个过滤器，
+  拒绝 `fork`/`vfork`/`clone`/`clone3`，所以「自己拉进程/开线程」必然触发 `SIGSYS`；
+- 运行期还会采样容器内进程树，捕捉执行外部程序、执行 setuid 程序（提权尝试）等情况；
+- 命中下列任一情况，该次评测**自动判 RE**，并写入 `data/sandbox_anomalies.log`
+  （JSONL，含时间、提交号、uid、用户名、语言、详情）：
+  提权尝试、创建额外进程、容器被强行终止、容器启动/运行失败、评测结束后残留进程；
+- 每个测试点都是全新容器，整题评测结束还会再做一次收尾核验（清理残留并计时），
+  不会把状态带到下一份提交。管理面板底部有「评测沙箱」卡片，可看最近异常、跑自检、
+  测量容器启动开销（实测 30~70ms/次）。
+
+管理面板底部也有「评测沙箱」卡片，可一键运行自检。若后端显示「未启用」，  
+说明系统缺少 bubblewrap（或不允许非 root 创建 user namespace），此时提交代码将直接运行。
+
+## 数据与备份
+
+所有运行数据都在 `data/`：`oj.db`（SQLite）、`problems/<id>/`（题面与测试数据）、  
+`users/<uid>_<name>/`（提交代码）。备份 = 直接打包 `data/`；清空 = 删除 `oj.db` 后重启。
+
+首次启动会自动建好空库，并写入 10 个预设标签（动态规划、贪心、数学…），  
+可在「题库 → 标签管理」里自由增删；题目、比赛、用户等数据一律为空。
+
+## 开发与 PR
+
+- 纯标准库，无依赖安装步骤；改完直接重启 `oj_server.py` 即可生效。
+- 页面与 CSS 都在 `oj_server.py` 里（`page()` / `CSS`），数据与评测逻辑在 `oj_core.py`，  
+  沙箱在 `oj_sandbox.py`。
+- 提交 PR 前请：
+  ```bash
+  python3 -m py_compile oj_server.py oj_core.py oj_sandbox.py
+  python3 oj_sandbox.py          # 确认沙箱自检通过
+  ```
+- 涉数据库结构变更请用**幂等迁移**（`CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info` + `ALTER TABLE`），  
+  不要破坏已有数据。
+
+## 安全提醒
+
+OJ 执行的是任意用户代码。请务必：
+
+- 在虚拟机 / 容器 / 独立主机上运行，不要放个人资料；
+- 生产环境只暴露反向代理端口（如 nginx → 127.0.0.1:8000），不要直接暴露 8000；
+- 保持 bubblewrap 可用，并定期 `apt upgrade`。
+
+## License
+
+MIT（如需其它协议请自行替换本段）。
