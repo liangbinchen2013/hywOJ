@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """hywOJ 核心模块 v2：用户系统 + 数据库 + 评测引擎 + Markdown 渲染"""
 import os, sqlite3, subprocess, tempfile, shutil, time, json, re, hashlib, secrets, zipfile, threading
+import concurrent.futures
 from pathlib import Path
 
 try:
@@ -633,7 +634,7 @@ def parse_zip(data_bytes, max_total_ms=60000, max_single_mem=GB, is_admin=False)
     cases: [(input, output, time_limit, memory_limit, score), ...]
     支持 1.in/1.out, *.in/*.ans，按编号排序
     """
-    max_file = 256 * MB        # 单个 .in/.out 上限
+    max_file = 512 * MB        # 单个 .in/.out 上限
     max_total = 1024 * MB      # 解压后总量上限（测试点内容最终都要进内存供评测）
     max_count = 2000           # 文件数量上限
     tmpdir = Path(tempfile.mkdtemp(prefix="zip_", dir=str(RUN_DIR)))
@@ -696,7 +697,7 @@ def import_zip_cases(pid, data_bytes, time_limit=1000, memory_limit=None, scorin
     pdir = d / "data"
     pdir.mkdir(parents=True, exist_ok=True)
     nsample = sum(1 for t in cfg if t.get("is_sample"))
-    max_file, max_total, max_count = 256 * MB, 1024 * MB, 2000
+    max_file, max_total, max_count = 512 * MB, 2048 * MB, 4000
     tmpdir = Path(tempfile.mkdtemp(prefix="zipi_", dir=str(RUN_DIR)))
     try:
         zpath = tmpdir / "data.zip"
@@ -825,6 +826,12 @@ class _RunFallback:
         self.truncated = False
 
 
+# 全局并发闸门：同时最多跑「核数一半」个容器。
+# 单份提交内部已经按测试点并行，多份提交同时进来时靠它兜住，避免把 VM 拖垮
+# （并发过高会撞 RLIMIT_NPROC / 内存，表现为 bwrap 报 Resource temporarily unavailable）。
+_SB_SLOTS = threading.BoundedSemaphore(max(1, min(16, (os.cpu_count() or 2) // 2)))
+
+
 def _sb_run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
             writable=False, cpu_seconds=15, job=None, phase="run", monitor=True):
     """统一执行入口：编译与运行都走沙箱。
@@ -834,18 +841,19 @@ def _sb_run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
     原来的裸 subprocess，行为与旧版本一致，避免开发环境跑不起来。
     返回对象带 `.anomalies`（沙箱异常列表），命中即应判 RE。
     """
-    if _sandbox is not None:
-        return _sandbox.run(cmd, workdir=workdir, stdin_data=stdin_data, timeout=timeout,
-                            mem_bytes=mem_bytes, writable=writable, cpu_seconds=cpu_seconds,
-                            job=job, phase=phase, monitor=monitor)
-    t0 = time.time()
-    r = subprocess.run(cmd, input=stdin_data if stdin_data else None,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       timeout=timeout, cwd=str(workdir),
-                       preexec_fn=_limits_preexec(mem_bytes))
-    out = _RunFallback(r)
-    out.elapsed = time.time() - t0
-    return out
+    with _SB_SLOTS:          # 排队时间不算进运行时间（见 r.elapsed）
+        if _sandbox is not None:
+            return _sandbox.run(cmd, workdir=workdir, stdin_data=stdin_data, timeout=timeout,
+                                mem_bytes=mem_bytes, writable=writable, cpu_seconds=cpu_seconds,
+                                job=job, phase=phase, monitor=monitor)
+        t0 = time.time()
+        r = subprocess.run(cmd, input=stdin_data if stdin_data else None,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=timeout, cwd=str(workdir),
+                           preexec_fn=_limits_preexec(mem_bytes))
+        out = _RunFallback(r)
+        out.elapsed = time.time() - t0
+        return out
 
 
 def sandbox_info():
@@ -944,7 +952,7 @@ def _limits_preexec(mem_bytes):
     import resource
 
     def set_limits():
-        mem = max(64 * MB, min(int(mem_bytes or 0) or (256 * MB), 2 * GB))
+        mem = max(64 * MB, min(int(mem_bytes or 0) or (256 * MB), 4 * GB))
         try:
             resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
         except (ValueError, OSError):
@@ -962,6 +970,22 @@ def _limits_preexec(mem_bytes):
         except (ValueError, OSError):
             pass
     return set_limits
+
+
+def judge_workers():
+    """并行评测的 worker 数：默认取系统核数的一半（至少 1、最多 8）。
+
+    单位是**测试点**而不是整份提交：同一份代码的不同测试点会被分到不同 worker，
+    各自在独立的沙箱容器里跑，互不影响。可用 HYWOJ_JUDGE_WORKERS 覆盖。
+    """
+    env = os.environ.get("HYWOJ_JUDGE_WORKERS", "").strip()
+    if env.isdigit() and int(env) > 0:
+        return max(1, min(32, int(env)))
+    try:
+        n = os.cpu_count() or 2
+    except Exception:
+        n = 2
+    return max(1, min(8, n // 2))
 
 
 def judge(code, lang, cases, scoring="average", job=None):
@@ -988,61 +1012,90 @@ def judge(code, lang, cases, scoring="average", job=None):
                 return JudgeResult("RE", 0, 0, msg)   # 沙箱本身出问题 → RE，不是选手的锅
             return JudgeResult("CE", 0, 0, msg)
         total_score, max_score, total_runtime = 0, 0, 0
-        results = []
-        for idx, case in enumerate(cases, 1):
-            stdin_data, expected = case[0], case[1]
-            # 允许传文件路径：几十 MB 的数据集按需读，别把整题 1GB 同时塞进内存
-            if isinstance(stdin_data, bytes):
-                stdin_data = stdin_data.decode("utf-8", "replace")
-            elif not isinstance(stdin_data, str):
-                try:
-                    stdin_data = Path(stdin_data).read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    stdin_data = ""
-            if isinstance(expected, bytes):
-                expected = expected.decode("utf-8", "replace")
-            elif not isinstance(expected, str):
-                try:
-                    expected = Path(expected).read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    expected = ""
+        workers = min(judge_workers(), max(1, len(cases)))
+        cancel = threading.Event()
+        stop = {}
+        stop_lock = threading.Lock()
+
+        def _abort(res):
+            """沙箱异常 / OLE：记录首个结论并让还没开始的测试点直接跳过。"""
+            with stop_lock:
+                stop.setdefault("result", res)
+            cancel.set()
+
+        def _load(v):
+            """用例内容可能是字符串、bytes 或文件路径（大测试数据惰性读盘）。"""
+            if isinstance(v, bytes):
+                return v.decode("utf-8", "replace")
+            if isinstance(v, str):
+                return v
+            try:
+                return Path(v).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
+
+        def run_one(idx, case):
+            """跑单个测试点：每次都是**全新容器**，容器退出即等价于沙箱重启。"""
+            if cancel.is_set():
+                return {"case": idx, "status": "SKIP", "score": 0, "runtime": 0}
+            stdin_data = _load(case[0])
+            expected = _load(case[1])
             tl = int(case[2]) if len(case) > 2 and case[2] else 1000
             mem = int(case[3]) if len(case) > 3 and case[3] else 256 * MB
             sc = int(case[4]) if len(case) > 4 and case[4] else 0
-            max_score += sc
             start = time.time()
             try:
                 r = _sb_run(run_cmd, workdir=workdir, stdin_data=stdin_data.encode("utf-8"),
                             timeout=max(0.1, tl / 1000.0), mem_bytes=mem,
                             cpu_seconds=max(2, int(tl / 1000.0) + 2), job=job, phase="run")
                 if getattr(r, "anomalies", None):
-                    return _sandbox_reject(r.anomalies)   # 沙箱异常 → 整份判 RE
+                    _abort(_sandbox_reject(r.anomalies))       # 沙箱异常 → 整份判 RE
+                    return {"case": idx, "status": "RE", "score": 0, "runtime": 0}
                 if getattr(r, "truncated", False):
                     # 只看 stdout：超过 128MB 判 OLE（不是 RE），stderr 不计
-                    return JudgeResult("OLE", 0, 0,
-                                       "输出超过 128MB 上限（stdout），判为 OLE。请检查是否有死循环输出或调试打印。")
-                elapsed = int((time.time() - start) * 1000)
-                total_runtime = max(total_runtime, elapsed)
+                    _abort(JudgeResult("OLE", 0, 0,
+                                       "输出超过 128MB 上限（stdout），判为 OLE。"
+                                       "请检查是否有死循环输出或调试打印。"))
+                    return {"case": idx, "status": "OLE", "score": 0, "runtime": 0}
+                # 用容器内的实际耗时：全局闸门排队的时间不能算进选手 runtime
+                elapsed = int(float(getattr(r, "elapsed", 0) or 0) * 1000)
+                if elapsed <= 0:
+                    elapsed = int((time.time() - start) * 1000)
                 if r.returncode != 0:
-                    results.append({"case": idx, "status": "RE", "score": 0, "runtime": elapsed})
-                    continue
+                    return {"case": idx, "status": "RE", "score": 0, "runtime": elapsed,
+                            "returncode": r.returncode}
                 out = _decode_console(r.stdout)
                 if _norm(out) == _norm(expected):
-                    total_score += sc
-                    results.append({"case": idx, "status": "AC", "score": sc, "runtime": elapsed})
-                else:
-                    results.append({"case": idx, "status": "WA", "score": 0, "runtime": elapsed,
-                                    "got": out[:300], "expected": expected[:300]})
+                    return {"case": idx, "status": "AC", "score": sc, "runtime": elapsed}
+                return {"case": idx, "status": "WA", "score": 0, "runtime": elapsed,
+                        "got": out[:300], "expected": expected[:300]}
             except subprocess.TimeoutExpired as e:
                 if getattr(e, "anomalies", None):
-                    return _sandbox_reject(e.anomalies)
-                results.append({"case": idx, "status": "TLE", "score": 0, "runtime": tl})
+                    _abort(_sandbox_reject(e.anomalies))
+                return {"case": idx, "status": "TLE", "score": 0, "runtime": tl}
             except Exception as e:
-                results.append({"case": idx, "status": "RE", "score": 0, "runtime": 0, "error": str(e)})
+                return {"case": idx, "status": "RE", "score": 0, "runtime": 0, "error": str(e)}
+
+        if workers <= 1 or len(cases) <= 1:
+            results = [run_one(i, c) for i, c in enumerate(cases, 1)]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers,
+                                                       thread_name_prefix="judge") as ex:
+                futs = [ex.submit(run_one, i, c) for i, c in enumerate(cases, 1)]
+                results = [f.result() for f in futs]
+        if stop.get("result") is not None:
+            # 沙箱出问题时仍走一次收尾，把残留清掉再返回
+            _sandbox_session_end(job, workdir)
+            return stop["result"]
         # 整题评完：重启式收尾（清理残留 + 核验），免得影响下一份提交
         rep = _sandbox_session_end(job, workdir)
         if rep.get("anomalies"):
             return _sandbox_reject(rep["anomalies"])
+        results = [x for x in results if x.get("status") != "SKIP"] or results
+        total_runtime = max([int(x.get("runtime") or 0) for x in results] or [0])
+        max_score = sum(int(x.get("score") or 0) for x in results)
+        total_score = sum(int(x["score"]) for x in results if x["status"] == "AC")
+        # 总状态取第一个非 AC 的测试点（按测试点顺序，保证结果稳定可复现）
         if any(x["status"] != "AC" for x in results):
             status = next(x for x in results if x["status"] != "AC")["status"]
         else:

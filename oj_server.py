@@ -12,7 +12,7 @@ BASE = Path(__file__).resolve().parent
 PORT = int(os.environ.get("HYWOJ_PORT", "8000"))
 # 单个请求体上限（题目数据 zip 上传等）。nginx 的 client_max_body_size 必须 ≥ 该值，
 # 否则会先被 nginx 拦成 413；用环境变量 HYWOJ_MAX_UPLOAD_MB 可按磁盘/内存调整。
-MAX_UPLOAD_MB = max(1, int(os.environ.get("HYWOJ_MAX_UPLOAD_MB", "256")))
+MAX_UPLOAD_MB = max(1, int(os.environ.get("HYWOJ_MAX_UPLOAD_MB", "512")))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 
 # 分片上传：浏览器把大 zip 切片后逐片 POST，单片远小于 Cloudflare Quick Tunnel 的
@@ -1135,6 +1135,13 @@ class Handler(BaseHTTPRequestHandler):
             self.route_post(path)
         except RequestTooLarge:
             return                      # 已经在 params() 里回过 413 页面，不必再写一次
+        except ValueError as e:
+            # 表单里的编号/时限等字段被塞了非数字（典型：problem_id=1 OR 1=1）
+            traceback.print_exc()
+            return self.send(400, page("参数错误",
+                f'<div class="card"><h1>参数格式不正确</h1>'
+                f'<p class="meta">{esc(e)}</p>'
+                f'<p><a class="btn grey sm" href="/">返回首页</a></p></div>'))
         except Exception as e:
             traceback.print_exc()
             self.send(500, page("错误", f'<div class="card"><h1>服务器错误</h1><pre>{esc(e)}</pre></div>'))
@@ -2301,7 +2308,7 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <input type="file" name="datafile" accept=".zip" required>
 <div class="up-status meta" style="margin-top:6px"></div>
 <p class="meta" style="margin-top:6px">上限 {MAX_UPLOAD_MB} MB；超过 8 MB 会自动分片上传，公网（经 Cloudflare）也能传。
-单个文件 ≤ 256 MB、解压后总量 ≤ 1 GB。
+单个文件 ≤ 512 MB、解压后总量 ≤ 2 GB。
 会删除现有全部正式测试点并替换为压缩包里的数据；样例不受影响（可在下方单独维护）。</p>
 <div style="margin-top:10px"><button class="btn blue" type="submit">上传并覆盖</button></div></form></div>
 {cards}
@@ -3023,7 +3030,7 @@ document.getElementById('submitBtn').onclick=function(){
 <label>测试数据压缩包（zip，内含 1.in/1.out 等成对文件）</label><input type="file" name="datafile" accept=".zip">
 <div class="up-status meta" style="margin-top:6px"></div>
 <p class="meta" style="margin-top:6px">上限 {MAX_UPLOAD_MB} MB；超过 8 MB 会自动分片上传，公网（经 Cloudflare 隧道）也能传。
-单个测试点文件 ≤ 256 MB、解压后总量 ≤ 1 GB。创建后仍可在「测试数据」页继续上传覆盖。默认时限 1s / 256MiB。普通用户：单题所有测试点总时限 ≤ 60s，单个测试点空间 ≤ 1GiB。单位以 1024 为基。</p>
+单个测试点文件 ≤ 512 MB、解压后总量 ≤ 2 GB。创建后仍可在「测试数据」页继续上传覆盖。默认时限 1s / 256MiB。普通用户：单题所有测试点总时限 ≤ 60s，单个测试点空间 ≤ 1GiB。单位以 1024 为基。</p>
 <div style="margin-top:14px"><button class="btn" type="submit">创建题目</button></div></form></div>"""
             else:
                 n = c.execute("SELECT COUNT(*) FROM contests WHERE owner_uid=?", (user["uid"],)).fetchone()[0]
@@ -3819,6 +3826,12 @@ setInterval(function(){
             if self.need_login(user):
                 return
             p = self.params()
+            # 「专栏/题解审核」工单只能由文章页的「申请审核」按钮生成（带文章编号），
+            # 不允许在新建工单里手填类型，避免伪造审核单。
+            if p.get("kind", "") == "article":
+                return self.send(200, page("提交失败",
+                    "<div class='err'>专栏审核工单请在文章页点「申请审核」发起。</div>"
+                    "<div class='card'><a href='/articles'>去专栏</a></div>", user))
             tid, err = core.create_ticket(user["uid"], user["username"],
                                           p.get("kind", "consult"), p.get("title", ""), p.get("content", ""),
                                           p.get("problem_id", "0"), p.get("contest_id", "0"),
@@ -4063,6 +4076,13 @@ setInterval(function(){
                 return self.send(400, page("错误", "<div class='card'>题目不存在或代码为空</div>", user))
             cfg = got[2]
             cases = core.get_cases_for_judge(pid, lazy=True)
+            if not cases:
+                # 只有样例、没有正式测试点：不产生"空评测 AC"的假记录
+                conn.close()
+                return self.send(400, page("无法评测",
+                    '<div class="err">本题还没有测试数据，暂时无法提交评测。</div>'
+                    f'<div class="card"><a class="btn grey sm" href="/problem/{pid}">返回题目</a></div>',
+                    user, "problems"))
             contest_id = int(p.get("contest_id", 0) or 0)
             vp_sid = 0
             if contest_id:
@@ -4878,6 +4898,8 @@ def main():
     print("[sandbox] backend=%s enabled=%s runner=%s %s" %
           (_si.get("backend"), _si.get("enabled"), _si.get("runner") or "-",
            _si.get("bwrap", "")), flush=True)
+    print("[judge] 并行评测 workers=%d（系统核数 %s，默认取一半，可用 HYWOJ_JUDGE_WORKERS 覆盖）"
+          % (core.judge_workers(), os.cpu_count()), flush=True)
     if not _si.get("enabled") and os.name == "posix":
         print("[sandbox] 警告：未启用沙箱，提交代码将直接运行（apt install -y bubblewrap 后重启）",
               flush=True)

@@ -26,6 +26,12 @@ from pathlib import Path
 IS_LINUX = (os.name == "posix")
 BWRAP = shutil.which("bwrap") if IS_LINUX else None
 
+# Windows 上没有 SIGKILL/SIGSYS 这几个常量（开发机只做语法/流程测试），
+# 用 getattr 兜底，避免在非 Linux 主机上因为读常量而抛 AttributeError。
+SIGKILL = getattr(signal, "SIGKILL", 9)
+SIGTERM = getattr(signal, "SIGTERM", 15)
+SIGSYS = getattr(signal, "SIGSYS", 31)
+
 # 沙箱是否真正可用（对外展示 / 自检用）
 ENABLED = bool(IS_LINUX and BWRAP)
 BACKEND = "bubblewrap" if ENABLED else ("none-posix" if IS_LINUX else "none-windows")
@@ -50,18 +56,28 @@ _EXTRA_RO = []   # [(宿主目录, 容器内目录), ...]
 EXPECTED_PROCS = 3
 # 进程树采样间隔（秒）：越小越灵敏，代价是 /proc 读取更频繁
 SAMPLE_INTERVAL = 0.004
+# 「侧通道」进程树采样：默认**关闭**以提升性能（每个测试点要读几百次 /proc，
+# 并行评测时开销成倍放大）。fork/clone 已由 toolchain/ojruns 的 seccomp 规则直接
+# 拦成 SIGSYS，不依赖采样也能发现；需要深度取证时用 HYWOJ_SANDBOX_SIDECHANNEL=1 打开。
+SIDE_CHANNEL = os.environ.get("HYWOJ_SANDBOX_SIDECHANNEL", "0").strip().lower() not in (
+    "", "0", "off", "false", "no")
 # 进程数上限（内核硬限制）。注意 RLIMIT_NPROC 按**宿主 uid** 统计（不是按命名空间），
 # kali 桌面本身就有十几个进程，设太小会让 bwrap 直接建不出命名空间，必须留足余量。
-RUN_NPROC = 64
+# 进程数上限**按宿主 uid 统计**（不是按 namespace），并行评多个测试点时同一 uid
+# 的 bwrap/程序会同时存在，设太小会直接 fork 失败（bwrap: Can't fork for pid 1:
+# Resource temporarily unavailable）。真正的 fork 炸弹由 seccomp(ojruns) 与 PID
+# namespace 兜住，这里只需要给正常并发留足余量。
+RUN_NPROC = 256
 
 # 单次运行最多保留多少 stdout（超出部分丢弃但继续读取），超出即判 OLE
 OUTPUT_CAP = 128 * 1024 * 1024
 # stderr 不参与 OLE 判定，只留一小段用于展示编译错误 / 运行诊断
 STDERR_CAP = 64 * 1024
-# /tmp 可写（部分运行时需要），但用 tmpfs 封顶，防止在容器里堆出大文件
-TMPFS_SIZE = 64 * 1024 * 1024
+# /tmp 可写（部分运行时需要），但用 tmpfs 封顶，防止在容器里堆出大文件。
+# 放宽到 256MB：有些题解会写临时缓冲，并行评测时也不容易撞上限。
+TMPFS_SIZE = int(os.environ.get("HYWOJ_TMPFS_MB", "256")) * 1024 * 1024
 # /dev/shm 默认是宿主的共享内存：必须换成容器私有的小 tmpfs，否则能写到宿主上
-SHM_SIZE = 8 * 1024 * 1024
+SHM_SIZE = int(os.environ.get("HYWOJ_SHM_MB", "32")) * 1024 * 1024
 
 ANOMALY_LOG = None            # 由 oj_core 在启动时设为 data/sandbox_anomalies.log
 _LOG_LOCK = threading.Lock()
@@ -120,7 +136,9 @@ if RUNNER:
 def info():
     return {"enabled": ENABLED, "backend": BACKEND, "bwrap": BWRAP or "",
             "log": ANOMALY_LOG or "", "expected_procs": EXPECTED_PROCS,
-            "runner": RUNNER or ""}
+            "runner": RUNNER or "", "side_channel": SIDE_CHANNEL,
+            "output_cap_mb": OUTPUT_CAP // (1024 * 1024),
+            "tmpfs_mb": TMPFS_SIZE // (1024 * 1024)}
 
 
 # ---------- 异常日志 ----------
@@ -309,9 +327,9 @@ def _preexec(mem_bytes, cpu_seconds=15, nproc=64):
     def set_limits():
         mem = int(mem_bytes or 0)
         if mem > 0:
-            # 至少 64MB（bwrap 自身也要内存），最多 2GB；额外 +16MB 抵消容器开销，
+            # 至少 64MB（bwrap 自身也要内存），最多 4GB；额外 +16MB 抵消容器开销，
             # 保证提交程序实际可用的地址空间与题目内存限制基本一致
-            mem = max(64 * 1024 * 1024, min(mem, 2 * 1024 * 1024 * 1024)) + 16 * 1024 * 1024
+            mem = max(64 * 1024 * 1024, min(mem, 4 * 1024 * 1024 * 1024)) + 16 * 1024 * 1024
             try:
                 resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
             except (ValueError, OSError):
@@ -320,7 +338,7 @@ def _preexec(mem_bytes, cpu_seconds=15, nproc=64):
         for res, val in (
             (resource.RLIMIT_CPU, (cpu, cpu + 1)),
             (resource.RLIMIT_NPROC, (int(nproc), int(nproc))),
-            (resource.RLIMIT_FSIZE, (64 * 1024 * 1024, 64 * 1024 * 1024)),
+            (resource.RLIMIT_FSIZE, (TMPFS_SIZE, TMPFS_SIZE)),
             (resource.RLIMIT_CORE, (0, 0)),
         ):
             try:
@@ -330,7 +348,7 @@ def _preexec(mem_bytes, cpu_seconds=15, nproc=64):
     return set_limits
 
 
-def _bwrap_args(workdir, writable, token):
+def _bwrap_args(workdir, writable, token, extra_env=None):
     args = [
         "--unshare-all",          # user/pid/net/ipc/uts/cgroup/mount 全隔离
         "--die-with-parent",      # 父进程（OJ）挂了，容器内进程一起死
@@ -361,6 +379,8 @@ def _bwrap_args(workdir, writable, token):
     ]
     if token:
         args += ["--setenv", "HYWOJ_JOB", token]
+    for k, v in (extra_env or {}).items():
+        args += ["--setenv", str(k), str(v)]
     # 只有题目工作目录可见：编译时可写，运行时只读（程序无法篡改自己的二进制/题目数据）
     args += ["--bind" if writable else "--ro-bind", str(workdir), BOX]
     args += ["--chdir", BOX]
@@ -370,17 +390,18 @@ def _bwrap_args(workdir, writable, token):
     return args
 
 
-def wrap(cmd, workdir, writable=False, token=None, guard=False):
+def wrap(cmd, workdir, writable=False, token=None, guard=False, extra_env=None):
     """把一条命令包成沙箱内的等价命令（工作目录内的路径改写成 /box/...）。
 
-    guard=True 时在前面加 seccomp 执行器（toolchain/ojruns），拦截一切 fork/clone。
+    guard=True 时在前面加评测执行器（toolchain/ojruns）：由它设 rlimit 并装
+    seccomp 拦截 fork/clone。extra_env 会通过 bwrap --setenv 传进容器。
     """
     if not ENABLED:
         return list(cmd)
     argv = [_box_path(x, workdir) if str(x).startswith("/") else str(x) for x in cmd]
     if guard and RUNNER:
         argv = [_box_path(RUNNER, workdir)] + argv
-    return [BWRAP] + _bwrap_args(workdir, writable, token) + ["--"] + argv
+    return [BWRAP] + _bwrap_args(workdir, writable, token, extra_env) + ["--"] + argv
 
 
 class RunResult:
@@ -418,9 +439,27 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
     异常会同时写入 sandbox_anomalies.log（带提交号/uid/用户名）。
     """
     token = "%08x%s" % (int(time.time() * 1000) & 0xFFFFFFFF, os.urandom(4).hex())
+    # rlimit 交给容器里的 ojruns 设置，而不是 Python 的 preexec_fn：
+    # preexec_fn 在多线程下会把 fork 串行化（每个容器都要抢一次），并行评测几乎拿不到加速。
+    use_runner = bool(ENABLED and RUNNER)
+    extra_env = None
+    pre = None
+    if use_runner:
+        extra_env = {
+            "HYWOJ_RL_CPU": str(max(1, int(cpu_seconds or 15))),
+            "HYWOJ_RL_NPROC": str(int(RUN_NPROC)),
+            "HYWOJ_RL_FSIZE_MB": str(max(1, TMPFS_SIZE // (1024 * 1024))),
+        }
+        mem = int(mem_bytes or 0)
+        if mem > 0:
+            mem = max(64 * 1024 * 1024, min(mem, 4 * 1024 * 1024 * 1024))
+            extra_env["HYWOJ_RL_AS_MB"] = str(mem // (1024 * 1024))
+        if phase == "compile":
+            extra_env["HYWOJ_NO_SECCOMP"] = "1"   # 编译器要 fork cc1plus
+    else:
+        pre = _preexec(mem_bytes, cpu_seconds, RUN_NPROC)
     argv = wrap(cmd, workdir, writable=writable, token=token if ENABLED else None,
-                guard=(phase != "compile"))
-    pre = _preexec(mem_bytes, cpu_seconds, 64 if phase == "compile" else RUN_NPROC)
+                guard=use_runner or (phase != "compile"), extra_env=extra_env)
     main_exe = _box_path(_resolve_exe(cmd[0]), workdir) if ENABLED else str(cmd[0])
     state = {"peak": 0, "extra": [], "extra_exes": set(), "escalation": set(),
              "workdir": workdir}
@@ -436,7 +475,7 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
     )
     stop = threading.Event()
     watcher = None
-    if ENABLED and monitor:
+    if ENABLED and monitor and SIDE_CHANNEL:
         watcher = threading.Thread(target=_watch, args=(proc.pid, stop, state, main_exe), daemon=True)
         watcher.start()
 
@@ -486,8 +525,11 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
     except subprocess.TimeoutExpired:
         timed_out = True
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
+            if IS_LINUX:
+                os.killpg(proc.pid, SIGKILL)   # 整个进程组一起杀，附带 fork 出来的残留
+            else:
+                proc.kill()
+        except (OSError, AttributeError):
             try:
                 proc.kill()
             except OSError:
@@ -523,13 +565,13 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
     # 2) 容器被强行终止（外部 kill / 关机）。bwrap 会把子进程的信号转成 128+sig 返回，
     #    如果 bwrap 自己被杀则直接是 -sig，两种都算。超时是我们自己杀的不算。
     if (not timed_out) and rc is not None:
-        if (rc < 0 and -rc in (signal.SIGKILL, signal.SIGTERM)) or \
-                rc in (128 + signal.SIGKILL, 128 + signal.SIGTERM):
+        if (rc < 0 and -rc in (SIGKILL, SIGTERM)) or \
+                rc in (128 + SIGKILL, 128 + SIGTERM):
             anomalies.append(log_anomaly("sandbox_killed", job, phase,
                                          "沙箱进程被终止（rc=%d）" % rc,
                                          {"returncode": rc}))
     # 3) 评测程序尝试创建额外进程/线程：seccomp 直接拦死，必然 SIGSYS
-    if (not timed_out) and rc is not None and (rc == -signal.SIGSYS or rc == 128 + signal.SIGSYS):
+    if (not timed_out) and rc is not None and (rc == -SIGSYS or rc == 128 + SIGSYS):
         anomalies.append(log_anomaly(
             "extra_process", job, phase,
             "尝试创建子进程/线程（已被 seccomp 拦截）",
