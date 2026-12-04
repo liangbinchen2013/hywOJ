@@ -208,7 +208,9 @@ pre.errout{max-height:240px;overflow:auto;white-space:pre-wrap}
 .st.CANCELLED{color:#64748b;background:rgba(100,116,139,.12);border-radius:4px}
 pre{background:#f6f8fa;color:#24292f;padding:13px;border-radius:6px;overflow-x:auto;font-size:13px;line-height:1.5;border:1px solid #e1e6eb}
 /* 行内代码：需要明显底板，和正文区分开 */
-.desc code,.md-body code,.post-body code,p code,li code,td code{background:#eef2f7;color:#b3253f;border:1px solid #e2e8f0;border-radius:4px;padding:1px 5px;font-size:.92em;font-family:'JetBrains Mono',ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+code{background:#eef2f7;color:#b3253f;border:1px solid #e2e8f0;border-radius:4px;padding:1px 5px;font-size:.92em;font-family:'JetBrains Mono',ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+/* 代码块里的 <code> 不再套一层底板 */
+pre code{background:none;border:0;padding:0;color:inherit;font-size:inherit;font-family:inherit;white-space:pre}
 .desc{margin:8px 0}
 .meta{color:#64748b;font-size:13px}
 .hero{text-align:center;padding:44px 20px}
