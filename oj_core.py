@@ -1322,17 +1322,33 @@ def _link_html(text, url):
 def _inline_md(s):
     """行内格式：先整体 HTML 转义（公式也不例外），再做 Markdown 替换。
 
-    先转义再渲染：公式里的 `<` `&` 不会变成真正的 HTML 标签（此前 $$..$$ 原样输出，
-    可被注入 <img onerror> 之类脚本）；加粗 / 斜体里也能正常写 $...$ 公式。
+    实现上用「占位符」把行内代码与公式先藏起来，再处理加粗/斜体/链接，最后还原：
+      * 公式里的 `<` `&` 不会变成标签（防 XSS）；
+      * `**$x^2$**`、`**$$\\frac{a}{b}$$**`、`` `$x$` `` 这些嵌套都不会被拆坏。
     """
     p = _esc(s)
+    slots = []
+
+    def _stash(html):
+        slots.append(html)
+        return "\x00%d\x00" % (len(slots) - 1)
+
+    # 1) 行内代码先占位：里面不解析 Markdown，也不解析公式
+    p = re.sub(r"`([^`\n]+)`", lambda m: _stash("<code>%s</code>" % m.group(1)), p)
+    # 2) 公式占位：$$...$$ 必须优先于 $...$，否则会只吃掉中间一半、两侧留下孤立的 $
+    p = re.sub(r"\$\$(.+?)\$\$",
+               lambda m: _stash('<span class="math-inline math-display">$$%s$$</span>' % m.group(1)), p)
+    p = re.sub(r"\$([^$\n]+?)\$",
+               lambda m: _stash('<span class="math-inline">$%s$</span>' % m.group(1)), p)
+    # 3) 普通 Markdown
     p = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", p)
     p = re.sub(r"~~(.+?)~~", r"<del>\1</del>", p)
-    p = re.sub(r"`([^`]+)`", r"<code>\1</code>", p)
     p = re.sub(r"(?<![\w*])\*([^*\n]+?)\*(?![\w*])", r"<em>\1</em>", p)
     p = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)",
                lambda m: _link_html(m.group(1), m.group(2)), p)
-    p = re.sub(r"\$([^$\n]+)\$", r'<span class="math-inline">$\1$</span>', p)
+    # 4) 还原占位符
+    for _ in range(3):        # 允许公式里再套行内代码之类的一层套一层
+        p = re.sub(r"\x00(\d+)\x00", lambda m: slots[int(m.group(1))], p)
     return p
 
 
@@ -2198,12 +2214,16 @@ def update_problem(pid, meta=None, statement=None, config=None, cases=None):
     if not got:
         return False
     cur_meta, cur_st, cur_cfg = got
+    prev_tl = int(cur_cfg.get("time_limit", 1000) or 1000)
+    prev_ml = int(cur_cfg.get("memory_limit", 256 * MB) or 256 * MB)
     if meta:
         cur_meta.update(meta)
     if statement:
         cur_st.update(statement)
     if config:
         cur_cfg.update(config)
+    new_tl = int(cur_cfg.get("time_limit", prev_tl) or prev_tl)
+    new_ml = int(cur_cfg.get("memory_limit", prev_ml) or prev_ml)
     if cases is not None:
         cur_cases = order_cases(cases)
     cur_st = {k: _norm_text(v) for k, v in cur_st.items()}
@@ -2221,7 +2241,31 @@ def update_problem(pid, meta=None, statement=None, config=None, cases=None):
 ## 数据范围
 {cur_st.get('data_range','')}
 """
+    if cur_st.get("background"):
+        st += f"""
+## 题目背景
+{cur_st.get('background','')}
+"""
     (d / "statement.md").write_text(st, encoding="utf-8")
+    # 题面页改了时限 / 空间：把「仍跟随题目设置」的测试点一起改掉
+    # （单独在数据页调过、值不等于旧默认值的测试点保持不动）
+    if cases is None and (new_tl != prev_tl or new_ml != prev_ml):
+        p, tc = _load_case_cfg(pid)
+        if tc:
+            hit = 0
+            for t in tc:
+                if t.get("is_sample"):
+                    continue
+                if new_tl != prev_tl and int(t.get("time_limit", prev_tl) or prev_tl) == prev_tl:
+                    t["time_limit"] = new_tl
+                    hit += 1
+                if new_ml != prev_ml and int(t.get("memory_limit", prev_ml) or prev_ml) == prev_ml:
+                    t["memory_limit"] = new_ml
+                    hit += 1
+            if hit:
+                # 直接写回，不用 _save_case_cfg：它会按列表下标重排 seq，
+                # 万一 testcases.json 里有空洞就会和 data/N.in 对不上
+                p.write_text(json.dumps(tc, ensure_ascii=False, indent=2), encoding="utf-8")
     if cases is not None:
         tc_cfg = [{"seq": i, "time_limit": c[2] if len(c) > 2 else 1000,
                    "memory_limit": c[3] if len(c) > 3 else 256 * MB,

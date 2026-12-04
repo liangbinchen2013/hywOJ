@@ -50,7 +50,23 @@ SUBMIT_MIN_GAP = int(os.environ.get("HYWOJ_SUBMIT_GAP", "5"))  # 同一用户两
 
 CDN_KATEX_CSS = '<link rel="stylesheet" href="/static/katex/katex.min.css">'
 CDN_KATEX_JS = '<script defer src="/static/katex/katex.min.js"></script><script defer src="/static/katex/auto-render.min.js"></script>'
-CDN_CODEMIRROR_CSS = '<link rel="stylesheet" href="/static/codemirror/codemirror.min.css"><link rel="stylesheet" href="/static/codemirror/material-darker.min.css">'
+CDN_CODEMIRROR_CSS = '<link rel="stylesheet" href="/static/codemirror/codemirror.min.css">'
+# 半屏 IDE 的亮色主题（GitHub Light 配色），与站内浅蓝风格、Markdown 代码块保持一致
+CM_LIGHT_CSS = """<style>
+.CodeMirror{background:#fbfcfe;color:#24292f;border:1px solid #e1e6eb;border-radius:6px;font-size:14px}
+.CodeMirror-gutters{background:#f3f6fa;border-right:1px solid #e1e6eb}
+.CodeMirror-linenumber{color:#9aa7b4}
+.CodeMirror-cursor{border-left:2px solid #24292f}
+.CodeMirror-selected,.CodeMirror-line::selection,.CodeMirror-line>span::selection{background:#dbeafe}
+.CodeMirror-activeline-background{background:#f1f6fd}
+.CodeMirror-matchingbracket{color:#0b5cad !important;background:#dceafc;border-radius:2px}
+.cm-keyword{color:#cf222e} .cm-atom{color:#0550ae} .cm-number{color:#0550ae}
+.cm-def{color:#8250df} .cm-variable{color:#24292f} .cm-variable-2{color:#0550ae}
+.cm-property{color:#0550ae} .cm-operator{color:#0550ae} .cm-comment{color:#6e7781;font-style:italic}
+.cm-string,.cm-string-2{color:#0a3069} .cm-meta{color:#953800} .cm-builtin{color:#8250df}
+.cm-tag{color:#116329} .cm-attribute{color:#0550ae} .cm-qualifier{color:#953800}
+.cm-type{color:#953800} .cm-bracket{color:#57606a}
+</style>"""
 CDN_CODEMIRROR_JS = '<script src="/static/codemirror/codemirror.min.js"></script><script src="/static/codemirror/clike.min.js"></script><script src="/static/codemirror/python.min.js"></script>'
 
 
@@ -190,7 +206,9 @@ label{display:block;margin:10px 0 5px;font-weight:600;color:#475569;font-size:14
 .st.MLE{color:#7b1fa2}
 pre.errout{max-height:240px;overflow:auto;white-space:pre-wrap}
 .st.CANCELLED{color:#64748b;background:rgba(100,116,139,.12);border-radius:4px}
-pre{background:#0f1b2d;color:#dbe6f5;padding:13px;border-radius:6px;overflow-x:auto;font-size:13px;line-height:1.5}
+pre{background:#f6f8fa;color:#24292f;padding:13px;border-radius:6px;overflow-x:auto;font-size:13px;line-height:1.5;border:1px solid #e1e6eb}
+/* 行内代码：需要明显底板，和正文区分开 */
+.desc code,.md-body code,.post-body code,p code,li code,td code{background:#eef2f7;color:#b3253f;border:1px solid #e2e8f0;border-radius:4px;padding:1px 5px;font-size:.92em;font-family:'JetBrains Mono',ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
 .desc{margin:8px 0}
 .meta{color:#64748b;font-size:13px}
 .hero{text-align:center;padding:44px 20px}
@@ -216,7 +234,7 @@ pre{background:#0f1b2d;color:#dbe6f5;padding:13px;border-radius:6px;overflow-x:a
 .ide-left h3{margin:16px 0 6px}
 .ide-left .md-body{margin-bottom:6px}
 .math-inline{color:inherit}
-.math-block{background:rgba(47,109,181,.06);padding:12px;border-radius:6px;margin:10px 0;text-align:center}
+.math-block{background:none;border:0;padding:0;margin:14px 0;text-align:center}
 .desc p{margin:8px 0}
 .desc ul,.md-body ul{padding-left:24px;margin:6px 0 6px 2px;list-style:disc}
 .desc ol,.md-body ol{padding-left:24px;margin:6px 0 6px 2px}
@@ -238,7 +256,7 @@ pre{background:#0f1b2d;color:#dbe6f5;padding:13px;border-radius:6px;overflow-x:a
 .sample-pair .sp-col{min-width:0}
 .sample-pair .sp-label{font-size:13px;font-weight:600;color:#475569;margin-bottom:5px}
 .sample-pair pre{margin:0;max-height:320px;overflow:auto}
-.sample-pair pre.sp-in{background:#132238}
+.sample-pair pre.sp-in{background:#f2f7ff}
 @media(max-width:780px){.sample-pair{grid-template-columns:1fr}}
 /* 批量样例输入行 */
 .sample-row{border:1px solid rgba(47,109,181,.10);border-radius:8px;padding:10px 12px 4px;margin-bottom:10px;background:rgba(47,109,181,.03)}
@@ -308,30 +326,30 @@ a.pg:hover{border-color:#2f6db5;color:#2f6db5}
 .side-links a{font-size:13px;color:#2f6db5}
 @media(max-width:920px){.detail-grid{grid-template-columns:1fr}}
 @media(max-width:800px){.ide-split{grid-template-columns:1fr}.wrap{padding:0 12px}}
-/* cqq / C 系代码块：复刻半屏 IDE 的 material-darker 渲染 */
-.cqq-block{background:#212121;border-radius:8px;overflow:hidden;margin:12px 0;box-shadow:0 2px 10px rgba(0,0,0,.18);font-family:Consolas,Monaco,"Courier New",monospace}
-.cqq-bar{display:flex;align-items:center;gap:10px;background:#1a1a1a;padding:7px 12px;border-bottom:1px solid #2f2f2f}
+/* cqq / C 系代码块：亮色主题（GitHub Light 配色），与整站浅色风格一致 */
+.cqq-block{background:#f6f8fa;border:1px solid #e1e6eb;border-radius:8px;overflow:hidden;margin:12px 0;box-shadow:0 2px 10px rgba(16,35,63,.06);font-family:Consolas,Monaco,"Courier New",monospace}
+.cqq-bar{display:flex;align-items:center;gap:10px;background:#eef2f7;padding:7px 12px;border-bottom:1px solid #e1e6eb}
 .cqq-dots{display:inline-flex;gap:6px}
 .cqq-dots i{width:10px;height:10px;border-radius:50%;display:block}
 .cqq-dots i:nth-child(1){background:#ff5f56}.cqq-dots i:nth-child(2){background:#ffbd2e}.cqq-dots i:nth-child(3){background:#27c93f}
-.cqq-lang{color:#89ddff;font-size:12px;font-weight:600;letter-spacing:.3px}
-.cqq-copy{margin-left:auto;background:#2f2f2f;color:#cbd5e1;border:1px solid #444;border-radius:5px;padding:3px 12px;font-size:12px;cursor:pointer;font-family:inherit}
-.cqq-copy:hover{background:#3d3d3d;color:#fff}
+.cqq-lang{color:#2f6db5;font-size:12px;font-weight:600;letter-spacing:.3px}
+.cqq-copy{margin-left:auto;background:#fff;color:#475569;border:1px solid #d0d7de;border-radius:5px;padding:3px 12px;font-size:12px;cursor:pointer;font-family:inherit}
+.cqq-copy:hover{background:#eef2f7;color:#10233f;border-color:#b9c6d4}
 .cqq-code{overflow-x:auto;padding:10px 0}
 .cqq-line{display:flex;width:max-content;min-width:100%;min-height:1.55em;line-height:1.55em;font-size:13px}
-.cqq-line:hover{background:rgba(255,255,255,.03)}
-.cqq-ln{flex:0 0 48px;text-align:right;padding-right:14px;margin-right:14px;color:#4a4a4a;user-select:none;border-right:1px solid #303030}
-.cqq-src{white-space:pre;color:#eff;flex:0 0 auto;padding-right:16px}
-.cqq-code .cm-keyword{color:#c792ea}
-.cqq-code .cm-type{color:#decb6b}
-.cqq-code .cm-atom{color:#f78c6c}
-.cqq-code .cm-number{color:#ff5370}
-.cqq-code .cm-def{color:#82aaff}
-.cqq-code .cm-string{color:#c3e88d}
-.cqq-code .cm-comment{color:#616161;font-style:italic}
-.cqq-code .cm-meta{color:#ffcb6b}
-.cqq-code .cm-builtin{color:#ffcb6b}
-.cqq-code .cm-operator{color:#89ddff}
+.cqq-line:hover{background:rgba(47,109,181,.05)}
+.cqq-ln{flex:0 0 48px;text-align:right;padding-right:14px;margin-right:14px;color:#9aa7b4;user-select:none;border-right:1px solid #e1e6eb}
+.cqq-src{white-space:pre;color:#24292f;flex:0 0 auto;padding-right:16px}
+.cqq-code .cm-keyword{color:#cf222e}
+.cqq-code .cm-type{color:#953800}
+.cqq-code .cm-atom{color:#0550ae}
+.cqq-code .cm-number{color:#0550ae}
+.cqq-code .cm-def{color:#8250df}
+.cqq-code .cm-string{color:#0a3069}
+.cqq-code .cm-comment{color:#6e7781;font-style:italic}
+.cqq-code .cm-meta{color:#953800}
+.cqq-code .cm-builtin{color:#8250df}
+.cqq-code .cm-operator{color:#0550ae}
 @media(max-width:560px){.cqq-ln{flex-basis:36px;padding-right:10px;margin-right:10px}}
 /* 比赛赛制 */
 .rulebox{background:#f3f8ff;border-left:3px solid #2f6db5;border-radius:4px;padding:10px 14px;margin:0 0 16px;font-size:13px;color:#1e293b;line-height:1.7}
@@ -522,12 +540,12 @@ a.pg:hover{border-color:var(--ui-primary); color:var(--ui-primary); text-decorat
   padding:10px 14px; margin-bottom:14px}
 .meta{color:var(--ui-muted)}
 .rulebox,.warnbox,.jobbox,.quota,.mutebox{border-radius:var(--ui-radius)}
-pre{border-radius:var(--ui-radius); background:#0f1b2d}
+pre{border-radius:var(--ui-radius); background:#f6f8fa; color:#24292f}
 .desc th{background:rgba(47,109,181,.06)}
 .ide-left,.ide-right{border:1px solid var(--ui-border); border-radius:var(--ui-radius); box-shadow:var(--ui-shadow)}
 .post-body{background:rgba(47,109,181,.05); border:1px solid var(--ui-border)}
 .post-item{border-bottom:1px solid var(--ui-border)}
-.math-block{background:rgba(47,109,181,.05); border:1px solid var(--ui-border)}
+.math-block{background:none; border:0}
 .nav-dot{background:#e0566b}
 @media(max-width:980px){
   header{height:auto; min-height:60px; flex-wrap:wrap; padding:10px 14px; gap:10px}
@@ -2536,6 +2554,8 @@ function ojCopyMd(btn){{
 <div class="row"><div><label>难度</label><select name="difficulty">{diff_opts}</select></div>
 <div><label>时限(ms)</label><input name="time_limit" type="number" value="{cfg.get('time_limit',1000)}"></div>
 <div><label>空间(MiB)</label><input name="memory_limit" type="number" value="{cfg.get('memory_limit',256*core.MB)//(1024*1024)}"></div></div>
+<p class="meta" style="margin:-4px 0 12px">改这里的时限 / 空间会自动同步到所有「仍跟随题目设置」的测试点；
+在「测试数据」页单独调过、数值与旧默认值不同的测试点保持原样。</p>
 <label>标签（从预设标签库勾选，避免分隔符不统一）</label>
 <div style="background:#f7f9fa;border-radius:6px;padding:12px">{self.tag_checkboxes(meta.get('tags',''))}</div>
 <label class="chk"><input type="checkbox" name="allow_solution" value="1" {'checked' if allow_sol else ''}> 开放题解通道（允许提交本题题解；题库列表会显示 ✓/✗）</label>
@@ -2703,11 +2723,11 @@ function ojCopyMd(btn){{
 <label>代码</label><textarea id="code"></textarea>
 <input type="hidden" id="pid" value="{pid}">
 <input type="hidden" id="contestId" value="{ide_cid}"></div></div>"""
-            head = CDN_CODEMIRROR_CSS
+            head = CDN_CODEMIRROR_CSS + CM_LIGHT_CSS
             script = CDN_CODEMIRROR_JS + """
 <script>
 var editor=CodeMirror.fromTextArea(document.getElementById('code'),{
-  mode:'text/x-c++src',theme:'material-darker',lineNumbers:true,indentUnit:4,lineWrapping:false});
+  mode:'text/x-c++src',lineNumbers:true,indentUnit:4,lineWrapping:false});
 /* 括号 / 引号自动配对：输入 ( [ { " ' 时补全右半边，光标停在中间；
    再输入右半边则直接跳过；成对时按退格一起删除。选中一段文字再按左括号会包住它。 */
 (function(cm){
@@ -2740,7 +2760,27 @@ var editor=CodeMirror.fromTextArea(document.getElementById('code'),{
   });
   keys['Backspace']=backspace;
   keys['Enter']='newlineAndIndent';
+  /* Tab：有选中就整体缩进，没有就插入 4 个空格；Shift+Tab 反向缩进。
+     （CodeMirror 默认不接管 Tab —— 会跳出输入框，所以必须显式绑定） */
+  keys['Tab']=function(cm){
+    if(cm.somethingSelected()){ cm.indentSelection('add'); return; }
+    cm.replaceSelection('    ','end');
+  };
+  keys['Shift-Tab']=function(cm){ cm.indentSelection('subtract'); };
   cm.addKeyMap(keys);
+  /* 兜底：有些浏览器/输入法不会把可打印字符送进 keymap，这里在文本真正插入后补右半边。
+     keymap 已经补过时（下一个字符就是右半边）直接跳过，不会重复插入。 */
+  cm.on('inputRead', function(cm, change){
+    if(!change.text || change.text.length !== 1){ return; }
+    var ch = change.text[0];
+    if(!pairs[ch]){ return; }
+    var c = change.from;
+    var line = cm.getLine(c.line) || '';
+    var after = line.charAt(c.ch + 1);
+    if(after === pairs[ch]){ return; }                 // 已经配对
+    if(after && " \t)].;,".indexOf(after) < 0 && /[A-Za-z0-9_]/.test(after)){ return; }
+    cm.replaceRange(pairs[ch], {line:c.line, ch:c.ch + 1});
+  });
 })(editor);
 document.getElementById('lang').addEventListener('change',function(){
   var v=this.value;
