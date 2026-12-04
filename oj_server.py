@@ -211,7 +211,22 @@ pre{background:#f6f8fa;color:#24292f;padding:13px;border-radius:6px;overflow-x:a
 code{background:#eef2f7;color:#b3253f;border:1px solid #e2e8f0;border-radius:4px;padding:1px 5px;font-size:.92em;font-family:'JetBrains Mono',ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
 /* 代码块里的 <code> 不再套一层底板 */
 pre code{background:none;border:0;padding:0;color:inherit;font-size:inherit;font-family:inherit;white-space:pre}
+/* 题目/专栏里的表格：宽了就横向滚动，不撑破正文 */
+.md-table{border-collapse:collapse;margin:12px 0;font-size:13.5px;display:block;max-width:100%;overflow-x:auto}
+.md-table th,.md-table td{border:1px solid #dde4ec;padding:6px 12px;text-align:left;vertical-align:top}
+.md-table th{background:#f1f5fa;font-weight:600;color:#10233f;white-space:nowrap}
+.md-table tr:nth-child(even) td{background:#fbfcfe}
+/* ::cute-table{...} 可爱表格容器：横向滚动 + 圆角边框 */
+.cute-table{margin:14px 0;max-width:100%;overflow-x:auto;border:1px solid #e1e6eb;border-radius:8px;background:#fff;padding:2px 4px}
+.cute-table .md-table{margin:8px 0;display:table;min-width:100%}
+.cute-table .md-table th:first-child,.cute-table .md-table td:first-child{border-left:0}
+.cute-table .md-table th:last-child,.cute-table .md-table td:last-child{border-right:0}
+.cute-table .md-table tr:first-child th{border-top:0}
+.cute-table .md-table tr:last-child td{border-bottom:0}
 .desc{margin:8px 0}
+.card-head{display:flex;align-items:center;gap:10px;justify-content:space-between;margin-bottom:8px}
+.card-head h3{margin:0}
+pre.code-view{max-height:600px;overflow:auto;white-space:pre}
 .meta{color:#64748b;font-size:13px}
 .hero{text-align:center;padding:44px 20px}
 .hero h1{font-size:34px;margin-bottom:8px}
@@ -748,22 +763,41 @@ CHUNK_UPLOAD_JS = """<script>
 </script>"""
 
 CQQ_SCRIPT = """<script>
-function cqqCopy(btn){
-  var box=btn.closest('.cqq-block'); if(!box){return;}
-  var raw=box.querySelector('.cqq-raw');
-  var txt=raw?raw.value:'';
-  var orig=btn.getAttribute('data-label')||'复制';
+/* 通用复制：优先 Clipboard API，失败退回 execCommand（http 内网也能用） */
+function ojCopyText(txt, btn){
+  var orig=btn.getAttribute('data-label')||btn.textContent;
   btn.setAttribute('data-label', orig);
   function done(){btn.textContent='已复制';setTimeout(function(){btn.textContent=orig;},1200);}
   function fallback(){
     var ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';
     document.body.appendChild(ta);ta.select();
-    try{document.execCommand('copy');}catch(e){}
-    document.body.removeChild(ta);done();
+    var ok=false;try{ok=document.execCommand('copy');}catch(e){}
+    document.body.removeChild(ta);
+    if(ok){done();}else{btn.textContent='请手动复制';setTimeout(function(){btn.textContent=orig;},1500);}
   }
-  if(navigator.clipboard&&navigator.clipboard.writeText){
+  if(navigator.clipboard&&navigator.clipboard.writeText&&window.isSecureContext){
     navigator.clipboard.writeText(txt).then(done,fallback);
   }else{fallback();}
+}
+function ojCopyUrl(url, btn){
+  var orig=btn.getAttribute('data-label')||btn.textContent;
+  btn.setAttribute('data-label', orig);
+  btn.textContent='复制中…';
+  fetch(url,{credentials:'same-origin'}).then(function(r){
+    if(!r.ok){throw new Error('HTTP '+r.status);}
+    return r.text();
+  }).then(function(t){
+    btn.textContent=orig;
+    ojCopyText(t, btn);
+  }).catch(function(){
+    btn.textContent=orig;
+    window.open(url,'_blank');
+  });
+}
+function cqqCopy(btn){
+  var box=btn.closest('.cqq-block'); if(!box){return;}
+  var raw=box.querySelector('.cqq-raw');
+  ojCopyText(raw?raw.value:'', btn);
 }
 </script>"""
 
@@ -2490,7 +2524,7 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <a href="/problem/{pid}/submissions">本题记录</a>
 <a href="/ide/{pid}{('?contest=' + str(contest_id)) if contest_id else ''}">半屏 IDE</a>
 {(f'<a href="/problem/{pid}/solutions{sol_q}">查看题解</a>' if not sol_blocked else '<span class="meta">题解赛后开放</span>')}
-<button class="btn grey sm" type="button" onclick="ojCopyMd(this)" style="margin-top:6px">复制 Markdown 源码</button></div></div>
+<button class="btn grey sm" type="button" onclick="ojCopyUrl('/problem/{pid}/src', this)" style="margin-top:6px">复制 Markdown 源码</button></div></div>
 <div class="card"><h3>标签</h3>{self.tag_badges(meta.get('tags', ''))}</div>
 {list_box}
 <div class="card"><h3>相关讨论</h3><p class="meta">题目版讨论，欢迎提问交流；题面、数据或 SPJ 需要完善可提交工单。</p>
@@ -2498,23 +2532,10 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <a href="/tickets/new?kind=problem&problem_id={pid}">提交题目完善工单 →</a></div></div>
 </aside>"""
             sol_notice = (f'<div class="warnbox">{esc(sol_reason)}</div>' if sol_blocked else '')
-            body = tabs + sol_notice + f"""<div class="card page-head"><h1>{pid}. {esc(title)} {dom_badge}</h1>{stats}</div>
+            body = tabs + sol_notice + f"""<div class="card page-head"><div class="card-head" style="margin:0">
+<h1 style="margin:0">{pid}. {esc(title)} {dom_badge}</h1>
+<button class="btn grey sm" type="button" onclick="ojCopyUrl('/problem/{pid}/src', this)">复制 Markdown</button></div>{stats}</div>
 <div class="detail-grid"><div class="detail-main">{main_cards}</div>{side}</div>"""
-            body += f"""<script>
-function ojCopyMd(btn){{
-  var old = btn.textContent;
-  fetch('/problem/{pid}/src').then(function(r){{ return r.text(); }}).then(function(t){{
-    if (navigator.clipboard && navigator.clipboard.writeText) {{ return navigator.clipboard.writeText(t); }}
-    var ta = document.createElement('textarea');
-    ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
-    document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
-  }}).then(function(){{
-    btn.textContent = '已复制'; setTimeout(function(){{ btn.textContent = old; }}, 1500);
-  }}).catch(function(){{
-    window.open('/problem/{pid}/src', '_blank');
-  }});
-}}
-</script>"""
             conn.close()
             return self.send(200, page(title, body, user, "problems"))
 
@@ -2610,9 +2631,10 @@ function ojCopyMd(btn){{
                     if it[key + "_big"]:
                         n_big += 1
                         fields += (f'<label>{label}</label>'
-                                   f'<div class="big-note">文件 {filesize(it[key + "_size"])}，体积过大不在页面内联'
-                                   f'（保存下面的时限/空间/分值不会改动文件内容）。以下是开头 '
-                                   f'{core.DATA_PREVIEW_BYTES // 1024} KB 预览：</div>'
+                                   f'<div class="big-note">文件 {filesize(it[key + "_size"])}（超过 '
+                                   f'{core.DATA_PAGE_INLINE_LIMIT // 1024} KB），页面只显示开头 '
+                                   f'{core.DATA_PREVIEW_BYTES // 1024} KB 预览（保存下面的时限/空间/分值'
+                                   f'不会改动文件内容）。</div>'
                                    f'<pre class="data-preview">{esc(it[key + "_preview"])}</pre>')
                     else:
                         fields += f'<label>{label}</label><textarea name="{key}" rows="4">{esc(it[key])}</textarea>'
@@ -2626,7 +2648,8 @@ function ojCopyMd(btn){{
             big_hint = ""
             if n_big:
                 big_hint = (f'<div class="big-note" style="margin-bottom:12px">本题有 {n_big} 个测试文件超过 '
-                            f'{core.DATA_INLINE_LIMIT // 1024} KB，页面只显示预览、也不会把它们读进内存。'
+                            f'{core.DATA_PAGE_INLINE_LIMIT // 1024} KB，页面只显示开头 '
+                            f'{core.DATA_PREVIEW_BYTES // 1024} KB 预览、也不会把它们读进内存。'
                             f'要改这些文件请用下面的「上传 zip 覆盖」，或直接改服务器 '
                             f'data/problems/{pid}/data/ 里的文件。</div>')
             msg = self.params().get("msg", "")
@@ -2933,14 +2956,15 @@ document.getElementById('submitBtn').onclick=function(){
                 st_html, score_txt = self.score_cell_text(ctrow, r, user, c)
                 trs += f"""<tr><td><a href="/result/{r['id']}">#{r['id']}</a></td><td>{self.shown(r)}</td>
 <td><a href="/problem/{r['problem_id']}">{esc(r['title'] or r['problem_id'])}</a></td>
-<td>{st_html}</td><td>{esc(score_txt)}</td><td class="meta">{r['created_at']}</td></tr>"""
+<td>{st_html}</td><td>{esc(score_txt)}</td><td class="meta">{r['created_at']}</td>
+<td><button class="btn grey sm" type="button" onclick="ojCopyUrl('/result/{r['id']}/code', this)">复制</button></td></tr>"""
             head = (self.rule_box(ctrow) +
                     ('<div class="warnbox">该赛制在比赛进行中不公开分数，赛后统一公布。</div>'
                      if ctrow is not None and not core.contest_score_visible(ctrow, user) else ''))
             body = f"""<h1>本赛提交记录</h1>{head}
 <div class="card"><a href="/contest/{cid}" class="btn grey">← 返回比赛</a></div>
-<div class="card"><table><tr><th>ID</th><th>用户</th><th>题目</th><th>结果</th><th>得分</th><th>时间</th></tr>
-{trs or '<tr><td colspan="6">暂无提交</td></tr>'}</table>{pager}</div>"""
+<div class="card"><table><tr><th>ID</th><th>用户</th><th>题目</th><th>结果</th><th>得分</th><th>时间</th><th>代码</th></tr>
+{trs or '<tr><td colspan="7">暂无提交</td></tr>'}</table>{pager}</div>"""
             conn.close()
             return self.send(200, page("本赛记录", body, user, "contests"))
 
@@ -3132,7 +3156,8 @@ document.getElementById('submitBtn').onclick=function(){
 <td><a href="/submissions?problem_id={r['problem_id']}">{esc(r['title'] or r['problem_id'])}</a></td>
 <td>{esc(core.LANGS.get(r['language'],{}).get('name',r['language']))}</td>
 <td><a href="/submissions?status={st}">{st_html}</a></td><td>{esc(score_txt)}</td><td>{r['runtime']}ms</td>
-<td class="meta">{r['created_at']}</td></tr>"""
+<td class="meta">{r['created_at']}</td>
+<td><button class="btn grey sm" type="button" onclick="ojCopyUrl('/result/{r['id']}/code', this)">复制</button></td></tr>"""
             st_opts = "".join(f'<option value="{s}" {"selected" if s==status else ""}>{s or "全部"}</option>'
                               for s in ["", "AC", "WA", "TLE", "OLE", "MLE", "CE", "RE", "PENDING"])
             body = f"""<h1>提交记录</h1>
@@ -3143,8 +3168,8 @@ document.getElementById('submitBtn').onclick=function(){
 <div style="flex:0 0 auto"><button class="btn" type="submit">搜索</button>
 <a href="/submissions" class="btn grey">重置</a></div></form></div>
 <div class="card"><table>
-<tr><th>ID</th><th>结果</th><th>用户</th><th>题目</th><th>语言</th><th>状态</th><th>得分</th><th>耗时</th><th>时间</th></tr>
-{trs or '<tr><td colspan="9">暂无提交</td></tr>'}</table>{pager}</div>"""
+<tr><th>ID</th><th>结果</th><th>用户</th><th>题目</th><th>语言</th><th>状态</th><th>得分</th><th>耗时</th><th>时间</th><th>代码</th></tr>
+{trs or '<tr><td colspan="10">暂无提交</td></tr>'}</table>{pager}</div>"""
             conn.close()
             return self.send(200, page("提交记录", body, user, "submissions"))
 
@@ -3160,13 +3185,24 @@ document.getElementById('submitBtn').onclick=function(){
             for r in rows:
                 st_html, score_txt = self.score_cell_text(None, r, user, c)
                 trs += f"""<tr><td><a href="/result/{r['id']}">#{r['id']}</a></td><td>{self.shown(r)}</td>
-<td>{st_html}</td><td>{esc(score_txt)}</td><td class="meta">{r['created_at']}</td></tr>"""
+<td>{st_html}</td><td>{esc(score_txt)}</td><td class="meta">{r['created_at']}</td>
+<td><button class="btn grey sm" type="button" onclick="ojCopyUrl('/result/{r['id']}/code', this)">复制</button></td></tr>"""
             body = f"""<h1>本题提交记录</h1>
 <div class="card"><a href="/submissions?problem_id={pid}" class="btn blue">在全部记录中筛选本题 →</a></div>
 <div class="card"><table>
-<tr><th>ID</th><th>用户</th><th>状态</th><th>得分</th><th>时间</th></tr>{trs or '<tr><td colspan="5">暂无提交</td></tr>'}</table>{pager}</div>"""
+<tr><th>ID</th><th>用户</th><th>状态</th><th>得分</th><th>时间</th><th>代码</th></tr>{trs or '<tr><td colspan="6">暂无提交</td></tr>'}</table>{pager}</div>"""
             conn.close()
             return self.send(200, page("本题记录", body, user, "problems"))
+
+        m = re.fullmatch(r"/result/(\d+)/code", path)
+        if m:
+            sid = int(m.group(1))
+            s = c.execute("SELECT * FROM submissions WHERE id=?", (sid,)).fetchone()
+            conn.close()
+            if not s or not self.visible(user, "problem", s["problem_id"]):
+                return self.send(404, "not found", "text/plain; charset=utf-8")
+            text = core.read_submission_code(s) or ""
+            return self.send(200, text, "text/plain; charset=utf-8")
 
         if path.startswith("/result/"):
             sid = int(path.split("/")[-1])
@@ -3244,7 +3280,9 @@ document.getElementById('submitBtn').onclick=function(){
             body = f"""<h1>评测结果 #{s['id']} {rejudge_btn}{lock_btn}</h1>
 <div class="card"><h2>{st_html} · 得分 {esc(score_txt)} · 耗时 {s['runtime']}ms {hacked_note}</h2>
 <p class="meta">{self.shown(s)} · {s['created_at']} · 题目 <a href="/problem/{s['problem_id']}">#{s['problem_id']}</a>{contest_note}</p>{detail_html}</div>
-<div class="card"><h3>提交的代码</h3><pre>{esc(code_text)}</pre></div>"""
+<div class="card"><div class="card-head"><h3>提交的代码</h3>
+<button class="btn grey sm" type="button" onclick="ojCopyUrl('/result/{s['id']}/code', this)">复制代码</button></div>
+<pre class="code-view">{esc(code_text)}</pre></div>"""
             conn.close()
             return self.send(200, page("评测结果", body, user, "submissions"))
 

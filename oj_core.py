@@ -1685,9 +1685,37 @@ def md_render(text):
             out.append('<div class="math-block">$$' + _esc(formula) + '$$</div>')
             continue
 
-        # cute-table 标记行，忽略
-        if stripped.startswith("::cute-table"):
-            i += 1
+        # 可爱表格容器 ::cute-table{tuack} ... ::（大括号里的参数只作样式后缀，可为空）
+        m = re.match(r"^::cute-table(?:\{([^}]*)\})?\s*$", stripped)
+        if m:
+            variant = re.sub(r"[^A-Za-z0-9_-]+", "", (m.group(1) or ""))
+            start = i + 1
+            j = start
+            while j < n and not re.fullmatch(r"::+\s*", lines[j].strip()):
+                j += 1
+            if j < n:
+                buf = lines[start:j]
+                i = j + 1
+            else:
+                # 忘了写收尾 ::：只吃紧随其后的那张表（含中间夹的空行），不吞后面正文
+                k = start
+                while k < n:
+                    cur = lines[k].strip()
+                    if cur.startswith("|"):
+                        k += 1
+                        continue
+                    if cur == "":
+                        t = k + 1
+                        while t < n and lines[t].strip() == "":
+                            t += 1
+                        if t < n and lines[t].strip().startswith("|"):
+                            k = t
+                            continue
+                    break
+                buf = lines[start:k]
+                i = k
+            cls = "cute-table" + (" cute-" + variant if variant else "")
+            out.append(f'<div class="{cls}">{md_render(chr(10).join(buf))}</div>')
             continue
 
         # 分隔线 ----------- 或 ---
@@ -1940,7 +1968,9 @@ def write_problem_files(pid, meta, statement, config, cases):
 # 展示类页面单个测试文件最多内联这么多字节；超过只给体积 + 开头预览，
 # 避免一个几 MB 的测试包就把页面拼成巨大字符串（曾导致 MemoryError / 进程被 OOM 杀掉）
 DATA_INLINE_LIMIT = 256 * 1024
-DATA_PREVIEW_BYTES = 4096
+# 「测试数据」管理页：超过 1KB 就只给预览（且只预览开头 1KB），避免大文件把页面撑慢
+DATA_PAGE_INLINE_LIMIT = 1024
+DATA_PREVIEW_BYTES = 1024
 
 
 def _parse_statement(st_text):
@@ -2040,7 +2070,7 @@ def read_problem_files(pid, skip_big=None):
         return None
 
 
-def read_problem_view(pid, inline_limit=DATA_INLINE_LIMIT, preview_bytes=DATA_PREVIEW_BYTES):
+def read_problem_view(pid, inline_limit=DATA_PAGE_INLINE_LIMIT, preview_bytes=DATA_PREVIEW_BYTES):
     """测试数据管理页专用：小文件给全文，大文件只给体积与开头预览。"""
     got = read_problem_text(pid)
     if not got:
