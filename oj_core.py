@@ -1105,6 +1105,21 @@ def running_judges():
     return _sandbox.active_jobs()
 
 
+def fail_stale_pending():
+    """服务启动时把上次停机时卡在「评测中」的提交标记为已中止。
+
+    评测是同步跑的，进程一重启这些记录就永远不会再更新，界面上会一直转圈。
+    """
+    conn = db()
+    n = conn.execute("SELECT COUNT(*) FROM submissions WHERE status='PENDING'").fetchone()[0]
+    if n:
+        conn.execute("UPDATE submissions SET status='CANCELLED', detail=? WHERE status='PENDING'",
+                     ("评测进程随服务重启中断（不是代码问题），请重新提交。",))
+        conn.commit()
+    conn.close()
+    return n
+
+
 def judge_workers():
     """并行评测的 worker 数：默认取系统核数的一半（至少 1、最多 8）。
 

@@ -5516,6 +5516,9 @@ def main():
               flush=True)
     # 服务（重新）启动时先补结算一次，覆盖停机期间结束的计分比赛
     _auto_rating_tick()
+    _stale = core.fail_stale_pending()
+    if _stale:
+        print("[judge] 已把 %d 条上次中断的「评测中」记录标记为已中止" % _stale, flush=True)
     threading.Thread(target=_rating_daemon, args=(60,), daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"hywOJ v2 running on http://0.0.0.0:{PORT}", flush=True)
