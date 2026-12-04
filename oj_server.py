@@ -69,6 +69,105 @@ CM_LIGHT_CSS = """<style>
 </style>"""
 CDN_CODEMIRROR_JS = '<script src="/static/codemirror/codemirror.min.js"></script><script src="/static/codemirror/clike.min.js"></script><script src="/static/codemirror/python.min.js"></script>'
 
+# 共用编辑器初始化（半屏 IDE / 提交页都用它）
+# 注意：这里必须用 raw 字符串 —— 普通三引号会把 \t \r \n 真的转义成控制字符，
+# 塞进 JS 字符串字面量里就会变成真实换行，整段脚本语法错误，编辑器直接不渲染。
+CM_SETUP_JS = r"""<script>
+function ojCMInit(el, opts){
+  if(!el || !window.CodeMirror){ return null; }
+  opts = opts || {};
+  var cm = CodeMirror.fromTextArea(el, {
+    mode: opts.mode || 'text/x-c++src',
+    lineNumbers: true, indentUnit: 4, tabSize: 4, lineWrapping: false
+  });
+  var pairs = {'(':')', '[':']', '{':'}'};
+  function opener(ch){
+    var sel = cm.getSelection();
+    if(sel){ cm.replaceSelection(ch + sel + pairs[ch]); return; }
+    var c = cm.getCursor(), line = cm.getLine(c.line) || '';
+    var next = line.charAt(c.ch);
+    if(next && !/[\s)\]}>.,;:]/.test(next)){ cm.replaceSelection(ch); return; }
+    cm.replaceSelection(ch + pairs[ch]);
+    cm.setCursor({line: c.line, ch: c.ch + 1});
+  }
+  function closer(ch){
+    var c = cm.getCursor(), line = cm.getLine(c.line) || '';
+    if(line.charAt(c.ch) === ch){ cm.setCursor({line: c.line, ch: c.ch + 1}); }
+    else { cm.replaceSelection(ch); }
+  }
+  function quote(ch){
+    var sel = cm.getSelection();
+    if(sel){ cm.replaceSelection(ch + sel + ch); return; }
+    var c = cm.getCursor(), line = cm.getLine(c.line) || '';
+    if(line.charAt(c.ch) === ch){ cm.setCursor({line: c.line, ch: c.ch + 1}); return; }
+    cm.replaceSelection(ch + ch);
+    cm.setCursor({line: c.line, ch: c.ch + 1});
+  }
+  function backspace(){
+    var c = cm.getCursor(), line = cm.getLine(c.line) || '';
+    var prev = line.charAt(c.ch - 1), next = line.charAt(c.ch);
+    if((pairs[prev] && pairs[prev] === next) || ((prev === '"' || prev === "'") && prev === next)){
+      cm.replaceRange('', {line: c.line, ch: c.ch - 1}, {line: c.line, ch: c.ch + 1});
+    } else { cm.execCommand('delCharBefore'); }
+  }
+  var keys = {};
+  Object.keys(pairs).forEach(function(k){
+    keys[k] = function(){ opener(k); };
+    keys[pairs[k]] = function(){ closer(pairs[k]); };
+  });
+  keys['"'] = function(){ quote('"'); };
+  keys["'"] = function(){ quote("'"); };
+  keys['Backspace'] = backspace;
+  keys['Enter'] = 'newlineAndIndent';
+  /* CodeMirror 默认不接管 Tab（会跳出输入框），这里显式绑定 */
+  keys['Tab'] = function(cm){
+    if(cm.somethingSelected()){ cm.indentSelection('add'); }
+    else { cm.replaceSelection('    ', 'end'); }
+  };
+  keys['Shift-Tab'] = function(cm){ cm.indentSelection('subtract'); };
+  cm.addKeyMap(keys);
+  /* 兜底：某些浏览器/输入法不把可打印字符送进 keymap，这里在插入后补右半边 */
+  cm.on('inputRead', function(cm, change){
+    if(!change.text || change.text.length !== 1){ return; }
+    var ch = change.text[0];
+    if(!pairs[ch]){ return; }
+    var c = change.from, line = cm.getLine(c.line) || '';
+    var after = line.charAt(c.ch + 1);
+    if(after === pairs[ch]){ return; }
+    if(after && /[A-Za-z0-9_]/.test(after)){ return; }
+    cm.replaceRange(pairs[ch], {line: c.line, ch: c.ch + 1});
+  });
+  var modes = {python3: 'text/x-python', plusc: 'text/x-c'};
+  cm.ojSetLang = function(lang){ cm.setOption('mode', modes[lang] || 'text/x-c++src'); };
+  return cm;
+}
+</script>"""
+
+
+def cm_page_assets(extra_js=""):
+    """CodeMirror 页面需要的 (extra_head, extra_script)。"""
+    return (CDN_CODEMIRROR_CSS + CM_LIGHT_CSS), (CDN_CODEMIRROR_JS + CM_SETUP_JS + extra_js)
+
+
+# 普通提交页（/submit 与题目「提交」标签）的初始化：把 id=code 的 textarea 换成编辑器，
+# 语言下拉框变化时同步高亮模式。CodeMirror 会把内容实时写回 textarea，表单照常提交。
+CM_SUBMIT_JS = """<script>
+(function(){
+  var el = document.getElementById('code');
+  if(!el){ return; }
+  var cm = ojCMInit(el, {mode:'text/x-c++src'});
+  var sel = el.form ? el.form.querySelector('select[name="language"]') : null;
+  if(cm && sel){
+    cm.ojSetLang(sel.value);
+    sel.addEventListener('change', function(){ cm.ojSetLang(sel.value); });
+  }
+})();
+</script>"""
+
+
+def cm_submit_assets():
+    return cm_page_assets(CM_SUBMIT_JS)
+
 
 def esc(s):
     return html.escape(str(s if s is not None else ""))
@@ -2474,10 +2573,11 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <input type="hidden" name="problem_id" value="{pid}">
 <input type="hidden" name="contest_id" value="{contest_id}">
 <label>语言</label><select name="language">{langs}</select>
-<label>代码</label><textarea name="code" rows="18" placeholder="粘贴代码，或使用半屏 IDE..."></textarea>
+<label>代码</label><textarea id="code" name="code" rows="18" placeholder="粘贴代码，或使用半屏 IDE..."></textarea>
 <div style="margin-top:14px"><button class="btn" type="submit" {'disabled' if paused_msg else ''}>{'评测已暂停' if paused_msg else '提交评测'}</button></div></form></div>"""
                 conn.close()
-                return self.send(200, page("提交", tabs + submit_body, user, "problems"))
+                cm_head, cm_script = cm_submit_assets()
+                return self.send(200, page("提交", tabs + submit_body, user, "problems", cm_head, cm_script))
             sample = ""
             for i, s in enumerate(samples, 1):
                 lbl = f"样例 {i}" if len(samples) > 1 else "样例"
@@ -2748,70 +2848,14 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <label>代码</label><textarea id="code"></textarea>
 <input type="hidden" id="pid" value="{pid}">
 <input type="hidden" id="contestId" value="{ide_cid}"></div></div>"""
-            head = CDN_CODEMIRROR_CSS + CM_LIGHT_CSS
-            script = CDN_CODEMIRROR_JS + """
-<script>
-var editor=CodeMirror.fromTextArea(document.getElementById('code'),{
-  mode:'text/x-c++src',lineNumbers:true,indentUnit:4,lineWrapping:false});
-/* 括号 / 引号自动配对：输入 ( [ { " ' 时补全右半边，光标停在中间；
-   再输入右半边则直接跳过；成对时按退格一起删除。选中一段文字再按左括号会包住它。 */
-(function(cm){
-  var pairs={'(':')','[':']','{':'}','"':'"',"'":"'"};
-  function closer(ch){
-    var c=cm.getCursor(), line=cm.getLine(c.line)||'';
-    if(line.charAt(c.ch)===ch){ cm.setCursor({line:c.line,ch:c.ch+1}); }
-    else { cm.replaceSelection(ch); }
-  }
-  function opener(ch){
-    var sel=cm.getSelection();
-    if(sel){ cm.replaceSelection(ch+sel+pairs[ch]); return; }
-    var c=cm.getCursor(), line=cm.getLine(c.line)||'';
-    var next=line.charAt(c.ch);
-    if(next && " \t\r\n)]}>.,;:".indexOf(next) < 0){ cm.replaceSelection(ch); return; }
-    cm.replaceSelection(ch+pairs[ch]);
-    cm.setCursor({line:c.line,ch:c.ch+1});
-  }
-  function backspace(cm){
-    var c=cm.getCursor(), line=cm.getLine(c.line)||'';
-    var prev=line.charAt(c.ch-1), next=line.charAt(c.ch);
-    if(pairs[prev]&&pairs[prev]===next){
-      cm.replaceRange('',{line:c.line,ch:c.ch-1},{line:c.line,ch:c.ch+1});
-    } else { cm.execCommand('delCharBefore'); }
-  }
-  var keys={};
-  Object.keys(pairs).forEach(function(k){
-    keys[k]=function(){opener(k);};
-    keys[pairs[k]]=function(){closer(pairs[k]);};
-  });
-  keys['Backspace']=backspace;
-  keys['Enter']='newlineAndIndent';
-  /* Tab：有选中就整体缩进，没有就插入 4 个空格；Shift+Tab 反向缩进。
-     （CodeMirror 默认不接管 Tab —— 会跳出输入框，所以必须显式绑定） */
-  keys['Tab']=function(cm){
-    if(cm.somethingSelected()){ cm.indentSelection('add'); return; }
-    cm.replaceSelection('    ','end');
-  };
-  keys['Shift-Tab']=function(cm){ cm.indentSelection('subtract'); };
-  cm.addKeyMap(keys);
-  /* 兜底：有些浏览器/输入法不会把可打印字符送进 keymap，这里在文本真正插入后补右半边。
-     keymap 已经补过时（下一个字符就是右半边）直接跳过，不会重复插入。 */
-  cm.on('inputRead', function(cm, change){
-    if(!change.text || change.text.length !== 1){ return; }
-    var ch = change.text[0];
-    if(!pairs[ch]){ return; }
-    var c = change.from;
-    var line = cm.getLine(c.line) || '';
-    var after = line.charAt(c.ch + 1);
-    if(after === pairs[ch]){ return; }                 // 已经配对
-    if(after && " \t)].;,".indexOf(after) < 0 && /[A-Za-z0-9_]/.test(after)){ return; }
-    cm.replaceRange(pairs[ch], {line:c.line, ch:c.ch + 1});
-  });
-})(editor);
-document.getElementById('lang').addEventListener('change',function(){
-  var v=this.value;
-  editor.setOption('mode', v==='python3'?'text/x-python':(v==='plusc'?'text/x-c':'text/x-c++src'));
-});
-function getCode(){return editor.getValue();}
+            head, script = cm_page_assets("""<script>
+var editor = ojCMInit(document.getElementById('code'), {mode:'text/x-c++src'});
+var langSel = document.getElementById('lang');
+if(langSel && editor){
+  editor.ojSetLang(langSel.value);
+  langSel.addEventListener('change', function(){ editor.ojSetLang(langSel.value); });
+}
+function getCode(){ return editor ? editor.getValue() : document.getElementById('code').value; }
 document.getElementById('runBtn').onclick=function(){
   var data=new URLSearchParams({code:getCode(),lang:document.getElementById('lang').value,
     input:document.getElementById('testInput').value});
@@ -2825,7 +2869,7 @@ document.getElementById('submitBtn').onclick=function(){
     contest_id:document.getElementById('contestId').value});
   fetch('/submit',{method:'POST',body:data}).then(r=>{location.href=r.url||'/submissions';});
 };
-</script>"""
+</script>""")
             conn.close()
             return self.send(200, page("IDE", body, user, "", head, script, rail=False))
 
@@ -2840,10 +2884,11 @@ document.getElementById('submitBtn').onclick=function(){
 <div class="card" style="max-width:820px"><h1>提交代码</h1>
 <form method="post" action="/submit"><div class="row"><div><label>题目</label><select name="problem_id">{opts}</select></div>
 <div><label>语言</label><select name="language">{langs}</select></div></div>
-<label>代码</label><textarea name="code" rows="18" placeholder="粘贴代码，或使用半屏 IDE..."></textarea>
+<label>代码</label><textarea id="code" name="code" rows="18" placeholder="粘贴代码，或使用半屏 IDE..."></textarea>
 <div style="margin-top:14px"><button class="btn" type="submit">提交评测</button></div></form></div>"""
             conn.close()
-            return self.send(200, page("提交", body, user, "submit"))
+            cm_head, cm_script = cm_submit_assets()
+            return self.send(200, page("提交", body, user, "submit", cm_head, cm_script))
 
         if path == "/contests":
             q = self.params().get("q", "").strip()
