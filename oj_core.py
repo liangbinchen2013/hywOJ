@@ -535,9 +535,10 @@ def create_all_user_dirs():
 # 英文字母、数字、下划线、短横线、点。中文与 / \ ? ! : * " < > | 等一律拒绝。
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{2,24}$")
 USERNAME_RULE = "用户名只能包含英文字母、数字、下划线、短横线与点，长度 2~24 位，不能含中文或 / \\ ? ! 等特殊字符"
-# 密码：只允许英文字母、数字（不允许中文与特殊字符）
-PASSWORD_RE = re.compile(r"^[A-Za-z0-9]{6,32}$")
-PASSWORD_RULE = "密码只能包含英文字母与数字，长度 6~32 位，不能包含中文或特殊字符"
+# 密码：6~64 位可打印 ASCII，允许 . - ? ! @ # $ % ^ & * ( ) _ + = 等特殊字符，
+# 只禁止空格与中文（避免复制粘贴时带入不可见字符，也避免终端/表单编码问题）
+PASSWORD_RE = re.compile(r"^[\x21-\x7e]{6,64}$")
+PASSWORD_RULE = "密码长度为 6~64 位，可用英文字母、数字与 . - ? ! @ # $ % 等特殊字符，不能包含空格或中文"
 
 
 def validate_username(name):
@@ -1200,11 +1201,14 @@ def judge(code, lang, cases, scoring="average", job=None):
             tl = int(case[2]) if len(case) > 2 and case[2] else 1000
             mem = int(case[3]) if len(case) > 3 and case[3] else 256 * MB
             sc = int(case[4]) if len(case) > 4 and case[4] else 0
+            # 墙钟上限放宽到 1.5 倍 + 0.5s：并行评测时容器启动与 CPU 抢占会让 wall time
+            # 被拉长，真正的 TLE 判定交给 CPU 时间，这里只兜住死循环。
+            wall_limit = max(0.5, tl / 1000.0 * 1.5 + 0.5)
             start = time.time()
             try:
                 r = _sb_run(run_cmd, workdir=workdir, stdin_data=stdin_data.encode("utf-8"),
-                            timeout=max(0.1, tl / 1000.0), mem_bytes=mem,
-                            cpu_seconds=max(2, int(tl / 1000.0) + 2), job=job, phase="run")
+                            timeout=wall_limit, mem_bytes=mem,
+                            cpu_seconds=int(wall_limit) + 2, job=job, phase="run")
                 if _sid and judge_cancelled(_sid):
                     # 被管理员强制停止：容器是被我们杀的，不当作沙箱异常
                     _abort(JudgeResult("CANCELLED", 0, 0, "本次评测已被管理员中止。"))
@@ -1218,10 +1222,11 @@ def judge(code, lang, cases, scoring="average", job=None):
                                        "输出超过 128MB 上限（stdout），判为 OLE。"
                                        "请检查是否有死循环输出或调试打印。"))
                     return {"case": idx, "status": "OLE", "score": 0, "runtime": 0}
-                # 用容器内的实际耗时：全局闸门排队的时间不能算进选手 runtime
-                elapsed = int(float(getattr(r, "elapsed", 0) or 0) * 1000)
-                if elapsed <= 0:
-                    elapsed = int((time.time() - start) * 1000)
+                # 运行时间用**CPU 时间**（utime+stime）：并行评测抢 CPU 只会拉长 wall time，
+                # 不该因此把正确程序判 TLE。CPU 时间采不到（极短程序）时退回墙钟。
+                cpu_ms = int(getattr(r, "cpu_ms", 0) or 0)
+                wall_ms = int(float(getattr(r, "elapsed", 0) or 0) * 1000)
+                elapsed = cpu_ms if cpu_ms >= 5 else (wall_ms or int((time.time() - start) * 1000))
                 mem_peak = int(getattr(r, "memory_peak", 0) or 0)
                 if getattr(r, "memory_exceeded", False) or (
                         r.returncode != 0 and mem_peak and mem_peak >= mem * 0.85):
@@ -1229,6 +1234,8 @@ def judge(code, lang, cases, scoring="average", job=None):
                     _abort(JudgeResult("MLE", 0, 0, _mle_text(mem_peak, mem)))
                     return {"case": idx, "status": "MLE", "score": 0, "runtime": elapsed,
                             "memory": mem_peak}
+                if cpu_ms and cpu_ms > tl:
+                    return {"case": idx, "status": "TLE", "score": 0, "runtime": cpu_ms}
                 if r.returncode != 0:
                     err_txt = _decode_console(r.stderr or b"").strip()[:800]
                     note = _rc_note(r.returncode)
@@ -1251,7 +1258,8 @@ def judge(code, lang, cases, scoring="average", job=None):
                     return {"case": idx, "status": "MLE", "score": 0, "runtime": tl}
                 if getattr(e, "anomalies", None):
                     _abort(_sandbox_reject(e.anomalies))
-                return {"case": idx, "status": "TLE", "score": 0, "runtime": tl}
+                cpu_ms = int(getattr(e, "cpu_ms", 0) or 0)
+                return {"case": idx, "status": "TLE", "score": 0, "runtime": cpu_ms or tl}
             except Exception as e:
                 return {"case": idx, "status": "RE", "score": 0, "runtime": 0, "error": str(e)}
 
@@ -2571,7 +2579,7 @@ def unban_user(uid):
 def delete_problem(pid):
     """删除题目：数据库记录 + 文件夹 + 该题所有提交，并从比赛中移除该题"""
     conn = db()
-    p = conn.execute("SELECT id FROM problems WHERE id=?", (pid,)).fetchone()
+    p = conn.execute("SELECT id,title,owner_uid FROM problems WHERE id=?", (pid,)).fetchone()
     if not p:
         conn.close()
         return False, "题目不存在"
@@ -2585,6 +2593,15 @@ def delete_problem(pid):
         conn.execute("UPDATE contests SET problem_ids=? WHERE id=?", (",".join(ids), ct["id"]))
     conn.commit()
     conn.close()
+    # 删除是不可恢复的，留一份审计记录：谁在什么时候删了什么题
+    try:
+        import datetime as _dt
+        with open(DATA / "deleted_problems.log", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "pid": pid, "title": p["title"], "owner_uid": p["owner_uid"],
+                                "submissions": len(subs)}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
     shutil.rmtree(problem_dir(pid), ignore_errors=True)
     for s in subs:
         shutil.rmtree(USERS_DIR / f"{s['uid']}_{s['username']}" / "submissions" / str(s["id"]),

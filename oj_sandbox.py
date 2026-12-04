@@ -460,11 +460,14 @@ def wrap(cmd, workdir, writable=False, token=None, guard=False, extra_env=None):
     return [BWRAP] + _bwrap_args(workdir, writable, token, extra_env) + ["--"] + argv
 
 
-# ---------- 内存上限采样（MLE 判定）----------
+# ---------- 资源采样：内存上限（MLE）+ CPU 时间（TLE）----------
 # RLIMIT_AS 只会让 malloc/mmap 失败：C++ 抛 std::bad_alloc（→ SIGABRT）、C 拿到 NULL
 # 再解引用（→ SIGSEGV）、Python 抛 MemoryError（→ 退出码 1），从退出状态根本分不清
 # 是「内存超限」还是「代码本身 RE」。所以另外用线程每 15ms 读一次 /proc 的 VmHWM
 #（峰值物理内存），一旦达到题目内存限制就杀进程组并判 MLE。
+#
+# 同时读 /proc/<pid>/stat 的 utime+stime 累加 CPU 时间：**TLE 只看 CPU 时间**，
+# 这样多个容器并行评测（抢 CPU）时，wall time 被拖长也不会把正确程序误判成 TLE。
 MEM_INTERVAL = 0.015
 
 
@@ -480,16 +483,43 @@ def _hwm_kb(pid):
     return 0
 
 
+_TICK_MS = 10.0
+try:
+    _hz = os.sysconf("SC_CLK_TCK") if IS_LINUX else 100
+    if isinstance(_hz, int) and _hz > 0:
+        _TICK_MS = 1000.0 / _hz
+except (ValueError, OSError, AttributeError):
+    pass
+
+
+def _cpu_ms(pid):
+    """读某进程已消耗的 CPU 时间（utime+stime，毫秒）。"""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            data = f.read()
+        # 第 2 个字段 comm 可能含空格/括号，从最后一个 ')' 之后开始切
+        rest = data[data.rfind(b")") + 2:].split()
+        return int((int(rest[11]) + int(rest[12])) * _TICK_MS)
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 def _mem_sampler(root, limit_bytes, stop, state, pgid):
-    """内存看门狗：峰值内存达到限制就杀掉整个容器并记 MLE。"""
+    """资源看门狗：采样内存（超限即杀 → MLE）与 CPU 时间（TLE 判定用）。"""
     while not stop.wait(MEM_INTERVAL):
         peak = 0
+        cpu = 0
         for p in _tree(root):
             v = _hwm_kb(p)
             if v > peak:
                 peak = v
+            c = _cpu_ms(p)
+            if c:
+                cpu += c          # 树里含 bwrap 自身，开销只有十几毫秒
         if peak > state.get("mem_kb", 0):
             state["mem_kb"] = peak
+        if cpu > state.get("cpu_ms", 0):
+            state["cpu_ms"] = cpu
         if limit_bytes and peak * 1024 >= limit_bytes:
             state["mem_exceeded"] = True
             _KILLED_BY_US.add(pgid)
@@ -507,7 +537,7 @@ class RunResult:
     """subprocess.CompletedProcess 的轻量替代，附带异常取证信息。"""
 
     def __init__(self, returncode, stdout, stderr, elapsed=0.0, anomalies=None, extra=None,
-                 truncated=False, memory_peak=0, memory_exceeded=False):
+                 truncated=False, memory_peak=0, memory_exceeded=False, cpu_ms=0):
         self.returncode = returncode
         self.stdout = stdout or b""
         self.stderr = stderr or b""
@@ -517,6 +547,7 @@ class RunResult:
         self.truncated = truncated
         self.memory_peak = memory_peak          # 峰值内存（字节）
         self.memory_exceeded = memory_exceeded  # 是否因内存超限被杀（MLE）
+        self.cpu_ms = cpu_ms                    # 实际 CPU 时间（毫秒，不含排队/抢占）
 
     def __repr__(self):
         return "<RunResult rc=%s %.3fs anomalies=%s>" % (self.returncode, self.elapsed,
@@ -527,11 +558,12 @@ class SandboxTimeout(subprocess.TimeoutExpired):
     """超时异常（保留原语义，额外带 anomaly 信息）。"""
 
     def __init__(self, cmd, timeout, output=None, stderr=None, anomalies=None,
-                 memory_peak=0, memory_exceeded=False):
+                 memory_peak=0, memory_exceeded=False, cpu_ms=0):
         super().__init__(cmd, timeout, output=output, stderr=stderr)
         self.anomalies = anomalies or []
         self.memory_peak = memory_peak
         self.memory_exceeded = memory_exceeded
+        self.cpu_ms = cpu_ms
 
 
 def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
@@ -589,11 +621,11 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
     if ENABLED and monitor and SIDE_CHANNEL:
         watcher = threading.Thread(target=_watch, args=(proc.pid, stop, state, main_exe), daemon=True)
         watcher.start()
-    # 内存看门狗只在国内 Linux 沙箱里跑（开发机退化模式用 rlimit 兜底）
+    # 资源看门狗（内存 MLE + CPU 时间）只在 Linux 沙箱里跑（开发机退化模式用 rlimit 兜底）
     mem_guard = None
-    if ENABLED and IS_LINUX and mem_bytes and int(mem_bytes) > 0:
+    if ENABLED and IS_LINUX:
         mem_guard = threading.Thread(target=_mem_sampler,
-                                     args=(proc.pid, int(mem_bytes), stop, state, proc.pid),
+                                     args=(proc.pid, int(mem_bytes or 0), stop, state, proc.pid),
                                      daemon=True)
         mem_guard.start()
 
@@ -630,15 +662,26 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
         for t in readers:
             t.start()
     try:
+        # stdin 一定要放到独立线程里写：大测试点的 stdin 有几十 MB，主线程 write 会被
+        # 子进程的读取速度卡住，导致 wait(timeout) 很晚才开始 —— 超时形同虚设，
+        # 并行时同一份代码会在不同测试点上忽 TLE 忽 AC（#59 就是这么来的）。
         if stdin_data:
+            def _feed():
+                try:
+                    proc.stdin.write(stdin_data)
+                except (BrokenPipeError, OSError):
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except (AttributeError, OSError):
+                        pass
+            threading.Thread(target=_feed, daemon=True).start()
+        else:
             try:
-                proc.stdin.write(stdin_data)
-            except (BrokenPipeError, OSError):
+                proc.stdin.close()
+            except (AttributeError, OSError):
                 pass
-        try:
-            proc.stdin.close()
-        except (AttributeError, OSError):
-            pass
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
@@ -657,6 +700,8 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
         except Exception:
             pass
     finally:
+        # 先记墙钟终点：后面 join 读线程 / 清理残留的时间不能算进程序耗时
+        wall_end = time.time()
         if _job_sid:
             unregister_job(_job_sid, proc.pid)
         for t in readers:
@@ -675,7 +720,7 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
                 os.kill(p, signal.SIGKILL)
             except OSError:
                 pass
-    elapsed = time.time() - start
+    elapsed = wall_end - start
     rc = proc.returncode
     err_text = (err or b"").decode("utf-8", "replace")
     anomalies = []
@@ -721,11 +766,13 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
     if timed_out:
         raise SandboxTimeout(argv, timeout, output=out, stderr=err, anomalies=anomalies,
                              memory_peak=int(state.get("mem_kb", 0)) * 1024,
-                             memory_exceeded=bool(state.get("mem_exceeded")))
+                             memory_exceeded=bool(state.get("mem_exceeded")),
+                             cpu_ms=int(state.get("cpu_ms", 0)))
     return RunResult(rc, out, err, elapsed, anomalies,
                      {"peak": state["peak"], "token": token}, truncated=truncated[0],
                      memory_peak=int(state.get("mem_kb", 0)) * 1024,
-                     memory_exceeded=bool(state.get("mem_exceeded")))
+                     memory_exceeded=bool(state.get("mem_exceeded")),
+                     cpu_ms=int(state.get("cpu_ms", 0)))
 
 
 def session_end(job, workdir, threshold_ms=200):

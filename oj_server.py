@@ -1584,9 +1584,9 @@ class Handler(BaseHTTPRequestHandler):
 <p class="meta" style="margin:-4px 0 10px">只能包含英文字母、数字、下划线、短横线、点，长度 2~24 位；不能含中文或 / \\ ? ! 等特殊字符（会影响文件路径）。</p>
 <label>昵称</label><input name="nickname" maxlength="24">
 <p class="meta" style="margin:-4px 0 10px">可选，显示用，可用中文。留空则与用户名相同。</p>
-<label>密码</label><input name="password" type="password" required pattern="[A-Za-z0-9]{6,32}"
-  title="只能包含英文字母与数字，长度 6~32 位">
-<p class="meta" style="margin:-4px 0 10px">只能包含英文字母与数字，长度 6~32 位；不能含中文或特殊字符。</p>
+<label>密码</label><input name="password" type="password" required minlength="6" maxlength="64"
+  title="6~64 位，可用字母、数字与 . - ? ! 等特殊字符，不能有空格或中文">
+<p class="meta" style="margin:-4px 0 10px">长度 6~64 位，可用英文字母、数字与 <code>. - ? ! @ # $ %</code> 等特殊字符；不能含空格或中文。</p>
 <div style="margin-top:16px"><button class="btn" type="submit">注册</button></div></form></div>"""
             conn.close()
             return self.send(200, page("注册", body, user, ""))
@@ -2233,7 +2233,7 @@ ticketKind(document.getElementById('kindSel').value);
 <div class="card"><h2>修改密码</h2>
 <form method="post" action="/settings/password">
 <label>当前密码</label><input type="password" name="old_password" required autocomplete="current-password">
-<label>新密码（6~32 位，只能英文与数字）</label><input type="password" name="new_password" required autocomplete="new-password">
+<label>新密码（6~64 位，可用字母数字与 . - ? ! 等特殊字符）</label><input type="password" name="new_password" required autocomplete="new-password">
 <label>确认新密码</label><input type="password" name="confirm_password" required autocomplete="new-password">
 <p class="meta" style="margin-top:6px">修改成功后，其它设备上的登录状态会全部失效，当前浏览器保持登录。</p>
 <div style="margin-top:12px"><button class="btn" type="submit">修改密码</button></div></form></div>
