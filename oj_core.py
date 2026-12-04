@@ -119,6 +119,12 @@ def init_db():
         key TEXT PRIMARY KEY,
         value TEXT DEFAULT ''
     );
+    CREATE TABLE IF NOT EXISTS ip_bans (
+        ip TEXT PRIMARY KEY,
+        reason TEXT DEFAULT '',
+        by_uid INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT (datetime('now','localtime'))
+    );
     CREATE TABLE IF NOT EXISTS problems (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         owner_uid INTEGER NOT NULL,
@@ -372,7 +378,10 @@ def init_db():
                      ("is_cheater", "INTEGER DEFAULT 0"),       # 作弊者（棕名）
                      ("cheat_reason", "TEXT DEFAULT ''"),
                      ("cheated_at", "TEXT DEFAULT ''"),
-                     ("cheat_count", "INTEGER DEFAULT 0")]:
+                     ("cheat_count", "INTEGER DEFAULT 0"),
+                     ("last_ip", "TEXT DEFAULT ''"),            # 最后一次登录 IP（仅超管可见）
+                     ("last_login_at", "TEXT DEFAULT ''"),      # 最后一次登录时间
+                     ("last_ua", "TEXT DEFAULT ''")]:           # 最后一次登录 UA（排障用）
         if col not in ucols:
             c.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
     c.execute("UPDATE users SET credit=100 WHERE credit IS NULL")
@@ -521,7 +530,39 @@ def create_all_user_dirs():
     conn.close()
 
 
+# ---------- 用户名 / 密码规则 ----------
+# 用户名会参与用户目录名（USERS_DIR/<uid>_<username>），所以只允许不会影响路径的字符：
+# 英文字母、数字、下划线、短横线、点。中文与 / \ ? ! : * " < > | 等一律拒绝。
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{2,24}$")
+USERNAME_RULE = "用户名只能包含英文字母、数字、下划线、短横线与点，长度 2~24 位，不能含中文或 / \\ ? ! 等特殊字符"
+# 密码：只允许英文字母、数字（不允许中文与特殊字符）
+PASSWORD_RE = re.compile(r"^[A-Za-z0-9]{6,32}$")
+PASSWORD_RULE = "密码只能包含英文字母与数字，长度 6~32 位，不能包含中文或特殊字符"
+
+
+def validate_username(name):
+    name = (name or "").strip()
+    if not name:
+        return None, "用户名不能为空"
+    if not USERNAME_RE.fullmatch(name):
+        return None, USERNAME_RULE
+    return name, ""
+
+
+def validate_password(password):
+    password = password or ""
+    if not PASSWORD_RE.fullmatch(password):
+        return None, PASSWORD_RULE
+    return password, ""
+
+
 def register_user(username, password, nickname=""):
+    username, err = validate_username(username)
+    if err:
+        return None, err
+    password, err = validate_password(password)
+    if err:
+        return None, err
     conn = db()
     if conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
         conn.close()
@@ -919,6 +960,42 @@ def _sandbox_reject(anomalies):
     return JudgeResult("RE", 0, 0, text)
 
 
+_SIG_NOTES = {
+    4: "非法指令（SIGILL）",
+    6: "进程中止（SIGABRT，常见于 std::bad_alloc / assert 失败）",
+    8: "算术异常（SIGFPE，如除以 0）",
+    9: "进程被强制终止（SIGKILL）",
+    11: "段错误（SIGSEGV，常见于数组越界 / 空指针 / 递归爆栈）",
+    25: "写入文件超过大小限制（SIGXFSZ）",
+}
+
+
+def _rc_note(rc):
+    """把退出码翻译成选手能看懂的一句话（RE 时展示）。"""
+    try:
+        rc = int(rc)
+    except (TypeError, ValueError):
+        return ""
+    sig = -rc if rc < 0 else (rc - 128 if rc > 128 else 0)
+    if sig and sig in _SIG_NOTES:
+        return "程序异常终止：" + _SIG_NOTES[sig]
+    if sig:
+        return "程序被信号 %d 终止" % sig
+    if rc:
+        return "程序以非零退出码 %d 结束" % rc
+    return ""
+
+
+def _mle_text(peak=0, limit=0):
+    """MLE 的展示文案。"""
+    text = "内存超限（MLE）"
+    if limit:
+        text += "：题目内存限制 %d MB" % int(limit / MB)
+    if peak:
+        text += "，实际峰值约 %d MB" % int(peak / MB)
+    return text + "。请检查数组/容器是否开得过大、递归是否过深、是否读入了超大数据。"
+
+
 def compile_code(lang, code, workdir, job=None):
     if lang == "python3":
         src = workdir / "main.py"
@@ -985,8 +1062,9 @@ def _limits_preexec(mem_bytes):
 _JUDGE_CANCEL = set()
 _JUDGE_CANCEL_LOCK = threading.Lock()
 
-STATUS_LABELS = {"AC": "AC", "WA": "WA", "TLE": "TLE", "OLE": "OLE", "CE": "CE",
-                 "RE": "RE", "PENDING": "评测中", "CANCELLED": "已中止", "PAUSED": "已暂停"}
+STATUS_LABELS = {"AC": "AC", "WA": "WA", "TLE": "TLE", "OLE": "OLE", "MLE": "MLE",
+                 "CE": "CE", "RE": "RE", "PENDING": "评测中", "CANCELLED": "已中止",
+                 "PAUSED": "已暂停"}
 
 
 def status_text(st):
@@ -1129,9 +1207,20 @@ def judge(code, lang, cases, scoring="average", job=None):
                 elapsed = int(float(getattr(r, "elapsed", 0) or 0) * 1000)
                 if elapsed <= 0:
                     elapsed = int((time.time() - start) * 1000)
+                mem_peak = int(getattr(r, "memory_peak", 0) or 0)
+                if getattr(r, "memory_exceeded", False) or (
+                        r.returncode != 0 and mem_peak and mem_peak >= mem * 0.85):
+                    # 内存超限：看门狗已杀掉进程，或退出异常且峰值内存逼近限制
+                    _abort(JudgeResult("MLE", 0, 0, _mle_text(mem_peak, mem)))
+                    return {"case": idx, "status": "MLE", "score": 0, "runtime": elapsed,
+                            "memory": mem_peak}
                 if r.returncode != 0:
+                    err_txt = _decode_console(r.stderr or b"").strip()[:800]
+                    note = _rc_note(r.returncode)
+                    if note:
+                        err_txt = (err_txt + "\n" + note).strip() if err_txt else note
                     return {"case": idx, "status": "RE", "score": 0, "runtime": elapsed,
-                            "returncode": r.returncode}
+                            "returncode": r.returncode, "stderr": err_txt}
                 out = _decode_console(r.stdout)
                 if _norm(out) == _norm(expected):
                     return {"case": idx, "status": "AC", "score": sc, "runtime": elapsed}
@@ -1141,6 +1230,10 @@ def judge(code, lang, cases, scoring="average", job=None):
                 if _sid and judge_cancelled(_sid):
                     _abort(JudgeResult("CANCELLED", 0, 0, "本次评测已被管理员中止。"))
                     return {"case": idx, "status": "CANCELLED", "score": 0, "runtime": 0}
+                if getattr(e, "memory_exceeded", False):
+                    _abort(JudgeResult("MLE", 0, 0,
+                                       _mle_text(getattr(e, "memory_peak", 0), mem)))
+                    return {"case": idx, "status": "MLE", "score": 0, "runtime": tl}
                 if getattr(e, "anomalies", None):
                     _abort(_sandbox_reject(e.anomalies))
                 return {"case": idx, "status": "TLE", "score": 0, "runtime": tl}
@@ -1185,25 +1278,39 @@ def judge(code, lang, cases, scoring="average", job=None):
 
 # ---------- Markdown 渲染（洛谷风格）----------
 def _esc(s):
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;"))
+
+
+def _safe_url(u):
+    """只允许 http/https/mailto/相对链接，挡掉 javascript: / data: 之类的 XSS 载体。"""
+    u = (u or "").strip()
+    probe = re.sub(r"[\s\x00-\x1f]", "", u).lower()
+    if probe.startswith(("javascript:", "vbscript:", "data:", "file:")):
+        return "#"
+    return u
+
+
+def _link_html(text, url):
+    return ('<a href="%s" rel="nofollow noopener" target="_blank">%s</a>'
+            % (_safe_url(url), text))
 
 
 def _inline_md(s):
-    """行内格式：先保护公式（不转义），再处理其余文本"""
-    parts = re.split(r"(\$[^$]+\$)", s)
-    out = []
-    for part in parts:
-        if part.startswith("$") and part.endswith("$") and len(part) > 2:
-            out.append('<span class="math-inline">' + part + '</span>')
-            continue
-        p = _esc(part)
-        p = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", p)
-        p = re.sub(r"~~(.+?)~~", r"<del>\1</del>", p)
-        p = re.sub(r"`([^`]+)`", r"<code>\1</code>", p)
-        p = re.sub(r"\*(.+?)\*", r"<em>\1</em>", p)
-        p = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', p)
-        out.append(p)
-    return "".join(out)
+    """行内格式：先整体 HTML 转义（公式也不例外），再做 Markdown 替换。
+
+    先转义再渲染：公式里的 `<` `&` 不会变成真正的 HTML 标签（此前 $$..$$ 原样输出，
+    可被注入 <img onerror> 之类脚本）；加粗 / 斜体里也能正常写 $...$ 公式。
+    """
+    p = _esc(s)
+    p = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", p)
+    p = re.sub(r"~~(.+?)~~", r"<del>\1</del>", p)
+    p = re.sub(r"`([^`]+)`", r"<code>\1</code>", p)
+    p = re.sub(r"(?<![\w*])\*([^*\n]+?)\*(?![\w*])", r"<em>\1</em>", p)
+    p = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)",
+               lambda m: _link_html(m.group(1), m.group(2)), p)
+    p = re.sub(r"\$([^$\n]+)\$", r'<span class="math-inline">$\1$</span>', p)
+    return p
 
 
 def _norm_text(s):
@@ -1536,7 +1643,7 @@ def md_render(text):
             else:
                 formula = stripped.strip("$")
                 i += 1
-            out.append('<div class="math-block">$$' + formula + '$$</div>')
+            out.append('<div class="math-block">$$' + _esc(formula) + '$$</div>')
             continue
 
         # cute-table 标记行，忽略
@@ -1771,6 +1878,11 @@ def write_problem_files(pid, meta, statement, config, cases):
 ## 数据范围
 {statement.get('data_range','')}
 """
+    if statement.get("background"):
+        st += f"""
+## 题目背景
+{statement.get('background','')}
+"""
     (d / "statement.md").write_text(st, encoding="utf-8")
     # 测试点：第 0 号为样例，其余为正式数据
     for i, c in enumerate(cases):
@@ -1793,12 +1905,13 @@ DATA_PREVIEW_BYTES = 4096
 
 
 def _parse_statement(st_text):
-    parts = re.split(r"\n## (输入格式|输出格式|数据范围)\n", st_text, maxsplit=3)
+    parts = re.split(r"\n## (题目背景|输入格式|输出格式|数据范围)\n", st_text, maxsplit=4)
     statement = {"description": parts[0].replace("# 题目描述\n", "", 1).strip()}
     for i in range(1, len(parts) - 1, 2):
-        key = {"输入格式": "input_desc", "输出格式": "output_desc", "数据范围": "data_range"}.get(parts[i], parts[i])
+        key = {"题目背景": "background", "输入格式": "input_desc", "输出格式": "output_desc",
+               "数据范围": "data_range"}.get(parts[i], parts[i])
         statement[key] = parts[i + 1].strip()
-    for k in ("input_desc", "output_desc", "data_range", "hint"):
+    for k in ("background", "input_desc", "output_desc", "data_range", "hint"):
         statement.setdefault(k, "")
     return statement
 
@@ -2162,13 +2275,17 @@ def delete_tag(tag_id):
 
 
 def normalize_tag_string(value):
-    """把任意分隔符的标签串统一成逗号分隔（去重、去空），兼容历史数据。"""
+    """把任意分隔符的标签串统一成逗号分隔（去重、去空），兼容历史数据。
+
+    只按逗号 / 顿号 / 分号 / 换行 / 制表符 / 连续两个以上空格分隔，
+    **单个空格保留在标签内部**（例如「图论 最短路」是一个标签，不会被拆成两个）。
+    """
     if not value:
         return ""
-    parts = re.split(r"[,，、;；\s]+", str(value))
+    parts = re.split(r"[,，、;；\n\r\t]+|\s{2,}", str(value))
     seen, out = set(), []
     for p in parts:
-        p = p.strip()
+        p = p.strip()[:20]
         if p and p not in seen:
             seen.add(p)
             out.append(p)
@@ -2309,11 +2426,50 @@ def set_contest_domain(cid, domain):
     return d
 
 
-def can_see(user, domain):
-    """管理员可见所有域；普通用户与匿名访客只能看到公开域。"""
-    if user and user.get("is_admin"):
+def can_see(user, domain, owner_uid=None, perm=None):
+    """域可见性。
+
+    公开域人人可见；隐藏域对以下人可见：
+      - 超级管理员 / 拥有对应管理权限的人（perm="problem"/"contest"）
+      - 该项的作者本人（owner_uid 与用户一致）
+    其余人（含匿名）一律看不到。
+    """
+    if normalize_domain(domain) == "public":
         return True
-    return normalize_domain(domain) == "public"
+    if not user:
+        return False
+    try:
+        if int(user.get("uid") or 0) == 1 or user.get("is_admin"):
+            return True
+    except (TypeError, ValueError):
+        pass
+    if perm and has_perm(user, perm):
+        return True
+    if owner_uid is not None:
+        try:
+            if int(owner_uid) == int(user.get("uid") or 0):
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def can_see_row(user, row, perm=None):
+    """按一行记录（含 domain / owner_uid 列）判断可见性。"""
+    if row is None:
+        return False
+    try:
+        dom = row["domain"]
+    except (KeyError, IndexError, TypeError):
+        dom = "public"
+    own = None
+    for key in ("owner_uid", "uid"):
+        try:
+            own = row[key]
+            break
+        except (KeyError, IndexError, TypeError):
+            continue
+    return can_see(user, dom, own, perm)
 
 
 # ---------- 封禁署名显示 ----------
@@ -2443,6 +2599,361 @@ def read_submission_code(s):
     for f in sorted(ud.glob("code.*")):
         return f.read_text(encoding="utf-8", errors="replace")
     return None
+
+
+# ---------- 登录 IP 记录 / IP 封禁（仅超管可用）----------
+_IP_BAN_CACHE = {"ts": 0.0, "ips": frozenset()}
+
+
+def record_login(uid, ip, ua=""):
+    """记录最后一次登录 IP（用于超管排查与 IP 封禁）。"""
+    if not uid:
+        return
+    ip = (ip or "").strip()[:64]
+    ua = (ua or "").strip()[:200]
+    conn = db()
+    conn.execute("UPDATE users SET last_ip=?,last_login_at=datetime('now','localtime'),last_ua=? "
+                 "WHERE uid=?", (ip, ua, int(uid)))
+    conn.commit()
+    conn.close()
+
+
+def invalidate_ip_ban_cache():
+    _IP_BAN_CACHE["ts"] = 0.0
+
+
+def ip_banned(ip):
+    """该 IP 是否被封禁（10 秒缓存）。"""
+    import time
+    ip = (ip or "").strip()
+    if not ip:
+        return False
+    now = time.time()
+    if now - _IP_BAN_CACHE["ts"] >= 10:
+        conn = db()
+        ips = frozenset(r[0] for r in conn.execute("SELECT ip FROM ip_bans"))
+        conn.close()
+        _IP_BAN_CACHE["ts"] = now
+        _IP_BAN_CACHE["ips"] = ips
+    return ip in _IP_BAN_CACHE["ips"]
+
+
+def ban_ip(ip, reason="", by_uid=0):
+    ip = (ip or "").strip()[:64]
+    if not ip:
+        return False, "IP 不能为空"
+    conn = db()
+    conn.execute("INSERT OR REPLACE INTO ip_bans (ip,reason,by_uid,created_at) VALUES (?,?,?,datetime('now','localtime'))",
+                 (ip, (reason or "")[:200], int(by_uid or 0)))
+    conn.commit()
+    conn.close()
+    invalidate_ip_ban_cache()
+    return True, f"已封禁 IP {ip}"
+
+
+def unban_ip(ip):
+    ip = (ip or "").strip()
+    conn = db()
+    conn.execute("DELETE FROM ip_bans WHERE ip=?", (ip,))
+    conn.commit()
+    conn.close()
+    invalidate_ip_ban_cache()
+    return True, f"已解封 IP {ip}"
+
+
+def list_ip_bans():
+    conn = db()
+    rows = conn.execute("""SELECT b.ip,b.reason,b.created_at,b.by_uid,
+        (SELECT COUNT(*) FROM users u WHERE u.last_ip=b.ip) AS users
+        FROM ip_bans b ORDER BY b.created_at DESC""").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def users_with_ip():
+    """按最后登录 IP 聚合用户，方便超管发现同 IP 小号。"""
+    conn = db()
+    rows = conn.execute("""SELECT last_ip,COUNT(*) AS n,GROUP_CONCAT(username,' / ') AS names,
+        MAX(last_login_at) AS last_at FROM users
+        WHERE COALESCE(last_ip,'')<>'' GROUP BY last_ip ORDER BY n DESC,last_at DESC""").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+# ---------- 批量封禁 / 彻底删除用户 ----------
+def bulk_ban(uids, by_uid=None):
+    ok, fail = 0, []
+    for uid in uids:
+        try:
+            uid = int(uid)
+        except (TypeError, ValueError):
+            continue
+        good, msg = ban_user(uid, by_uid=by_uid)
+        if good:
+            ok += 1
+        else:
+            fail.append(f"UID {uid}: {msg}")
+    return ok, fail
+
+
+def purge_user(uid):
+    """彻底删除一个用户及其全部内容（专栏、讨论、回复、提交、工单、题单…）。
+
+    该用户创建的**题目/比赛不删除**（避免连带删掉别人的提交与测试数据），
+    统一移交给超级管理员（uid=1）。
+    """
+    uid = int(uid or 0)
+    conn = db()
+    u = conn.execute("SELECT uid,username FROM users WHERE uid=?", (uid,)).fetchone()
+    if not u:
+        conn.close()
+        return False, "用户不存在"
+    if uid == ADMIN_UID:
+        conn.close()
+        return False, "不能删除超级管理员"
+    uname = u["username"]
+    sids = [r[0] for r in conn.execute("SELECT id FROM submissions WHERE uid=?", (uid,))]
+    pids = [r[0] for r in conn.execute("SELECT id FROM discussions WHERE uid=?", (uid,))]
+    aids = [r[0] for r in conn.execute("SELECT id FROM articles WHERE uid=?", (uid,))]
+    tids = [r[0] for r in conn.execute("SELECT id FROM tickets WHERE uid=?", (uid,))]
+    lids = [r[0] for r in conn.execute("SELECT id FROM problem_lists WHERE owner_uid=?", (uid,))]
+    np = conn.execute("UPDATE problems SET owner_uid=? WHERE owner_uid=?", (ADMIN_UID, uid)).rowcount
+    nc = conn.execute("UPDATE contests SET owner_uid=? WHERE owner_uid=?", (ADMIN_UID, uid)).rowcount
+    for pid in pids:
+        conn.execute("DELETE FROM discussion_replies WHERE post_id=?", (pid,))
+    conn.execute("DELETE FROM discussion_replies WHERE uid=?", (uid,))
+    conn.execute("DELETE FROM discussions WHERE uid=?", (uid,))
+    for aid in aids:
+        conn.execute("DELETE FROM tickets WHERE article_id=?", (aid,))
+        conn.execute("DELETE FROM ticket_replies WHERE ticket_id IN "
+                     "(SELECT id FROM tickets WHERE article_id=?)", (aid,))
+    conn.execute("DELETE FROM articles WHERE uid=?", (uid,))
+    for tid in tids:
+        conn.execute("DELETE FROM ticket_replies WHERE ticket_id=?", (tid,))
+    conn.execute("DELETE FROM ticket_replies WHERE uid=?", (uid,))
+    conn.execute("DELETE FROM tickets WHERE uid=?", (uid,))
+    conn.execute("DELETE FROM submissions WHERE uid=?", (uid,))
+    conn.execute("DELETE FROM hacks WHERE hacker_uid=?", (uid,))
+    conn.execute("DELETE FROM notifications WHERE uid=? OR actor_uid=?", (uid, uid))
+    conn.execute("DELETE FROM punishments WHERE uid=? OR by_uid=?", (uid, uid))
+    conn.execute("DELETE FROM vp_sessions WHERE uid=?", (uid,))
+    conn.execute("DELETE FROM rating_history WHERE uid=?", (uid,))
+    for lid in lids:
+        conn.execute("DELETE FROM problem_list_items WHERE list_id=?", (lid,))
+    conn.execute("DELETE FROM problem_lists WHERE owner_uid=?", (uid,))
+    conn.execute("DELETE FROM sessions WHERE uid=?", (uid,))
+    conn.execute("DELETE FROM uid_reserved WHERE uid=?", (uid,))
+    conn.execute("DELETE FROM users WHERE uid=?", (uid,))
+    conn.commit()
+    conn.close()
+    shutil.rmtree(USERS_DIR / f"{uid}_{uname}", ignore_errors=True)
+    invalidate_banned_cache()
+    for s in sids:
+        shutil.rmtree(USERS_DIR / f"{uid}_{uname}" / "submissions" / str(s), ignore_errors=True)
+    return True, (f"已删除 {uname}（UID {uid}）：提交 {len(sids)}、讨论 {len(pids)}、"
+                  f"专栏 {len(aids)}、工单 {len(tids)}；题目 {np} 道 / 比赛 {nc} 场已移交超管")
+
+
+# ---------- 全站 ID 前移（紧凑化）----------
+_RN_SHIFT = 1000000
+
+
+def _rn_has(conn, table):
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                             (table,)).fetchone())
+
+
+def _rn_map(conn, table, col):
+    if not _rn_has(conn, table):
+        return {}
+    rows = [r[0] for r in conn.execute(f"SELECT {col} FROM {table} ORDER BY {col}")]
+    return {old: i + 1 for i, old in enumerate(rows)}
+
+
+def _rn_apply(conn, table, col, mp):
+    """把 table.col 里的旧 id 按映射改成新 id。
+
+    先把整列挪到偏移区（+_RN_SHIFT）再落到新值，避免主键 / UNIQUE 在中间态冲突。
+    """
+    conn.execute(f"UPDATE {table} SET {col}={col}+?", (_RN_SHIFT,))
+    for old, new in mp.items():
+        conn.execute(f"UPDATE {table} SET {col}=? WHERE {col}=?", (new, old + _RN_SHIFT))
+
+
+def _rn_children(conn, table, col, mp):
+    """外键列：先清掉指向已删除记录的孤儿值，再两段式（整体偏移 → 落到新值）。
+
+    不清孤儿会有隐患：旧 id 9 指向已删除的题目，压紧后新 id 9 属于另一道题，
+    这条孤儿记录就会「指错人」。
+    """
+    if not _rn_has(conn, table):
+        return
+    if mp:
+        known = ", ".join(str(int(k)) for k in mp)
+        conn.execute(f"UPDATE {table} SET {col}=0 WHERE {col}<>0 AND {col} NOT IN ({known})")
+    for old in mp:
+        conn.execute(f"UPDATE {table} SET {col}={col}+? WHERE {col}=?", (_RN_SHIFT, old))
+    for old, new in mp.items():
+        conn.execute(f"UPDATE {table} SET {col}=? WHERE {col}=?", (new, old + _RN_SHIFT))
+
+
+def renumber_all():
+    """把所有自增 ID 压紧成 1..N（删过东西之后不留空洞），并同步修正所有引用。
+
+    覆盖：users/problems/contests/submissions/discussions/articles/tickets/
+    notifications/punishments/tags/problem_lists 及其外键、比赛题号串、磁盘目录。
+    返回每个实体的重命名条数。
+    """
+    init_db()          # 确保老库补齐所有表/列
+    conn = db()
+    summary = {}
+
+    # 1) 用户
+    umap = _rn_map(conn, "users", "uid")
+    conn.execute("UPDATE users SET uid=uid+?", (_RN_SHIFT,))
+    for old, new in umap.items():
+        conn.execute("UPDATE users SET uid=? WHERE uid=?", (new, old + _RN_SHIFT))
+    for tbl, col in (("problems", "owner_uid"), ("contests", "owner_uid"),
+                     ("submissions", "uid"), ("hacks", "hacker_uid"), ("sessions", "uid"),
+                     ("discussions", "uid"), ("discussion_replies", "uid"),
+                     ("articles", "uid"), ("tickets", "uid"), ("ticket_replies", "uid"),
+                     ("notifications", "uid"), ("notifications", "actor_uid"),
+                     ("punishments", "uid"), ("punishments", "by_uid"),
+                     ("problem_lists", "owner_uid"), ("vp_sessions", "uid"),
+                     ("rating_history", "uid")):
+        _rn_children(conn, tbl, col, umap)
+    # uid_reserved 是「已用过的 uid」登记表，可能含已删除用户的 uid（主键，不能当普通外键改）
+    conn.execute("DELETE FROM uid_reserved")
+    conn.executemany("INSERT OR IGNORE INTO uid_reserved(uid) VALUES (?)",
+                     [(u,) for u in umap.values()])
+    summary["users"] = len(umap)
+
+    # 2) 题目（比赛里的 problem_ids 串单独处理）
+    pmap = _rn_map(conn, "problems", "id")
+    conn.execute("UPDATE problems SET id=id+?", (_RN_SHIFT,))
+    for old, new in pmap.items():
+        conn.execute("UPDATE problems SET id=? WHERE id=?", (new, old + _RN_SHIFT))
+    for tbl, col in (("testcases", "problem_id"), ("submissions", "problem_id"),
+                     ("articles", "problem_id"), ("discussions", "problem_id"),
+                     ("tickets", "problem_id"), ("problem_list_items", "problem_id"),
+                     ("hacks", "problem_id")):
+        _rn_children(conn, tbl, col, pmap)
+    for ct in conn.execute("SELECT id,problem_ids FROM contests").fetchall():
+        ids = [x.strip() for x in str(ct["problem_ids"] or "").split(",") if x.strip()]
+        new_ids = [str(pmap.get(int(x), 0)) for x in ids if x.isdigit() and int(x) in pmap]
+        conn.execute("UPDATE contests SET problem_ids=? WHERE id=?", (",".join(new_ids), ct["id"]))
+    summary["problems"] = len(pmap)
+
+    # 3) 比赛
+    cmap = _rn_map(conn, "contests", "id")
+    conn.execute("UPDATE contests SET id=id+?", (_RN_SHIFT,))
+    for old, new in cmap.items():
+        conn.execute("UPDATE contests SET id=? WHERE id=?", (new, old + _RN_SHIFT))
+    for tbl, col in (("submissions", "contest_id"), ("hacks", "contest_id"),
+                     ("vp_sessions", "contest_id"), ("rating_history", "contest_id")):
+        _rn_children(conn, tbl, col, cmap)
+    summary["contests"] = len(cmap)
+
+    # 4) 提交（连带磁盘目录）
+    smap = _rn_map(conn, "submissions", "id")
+    conn.execute("UPDATE submissions SET id=id+?", (_RN_SHIFT,))
+    for old, new in smap.items():
+        conn.execute("UPDATE submissions SET id=? WHERE id=?", (new, old + _RN_SHIFT))
+    _rn_children(conn, "hacks", "sid", smap)
+    summary["submissions"] = len(smap)
+
+    # 5) 讨论 / 专栏 / 工单
+    dmap = _rn_map(conn, "discussions", "id")
+    conn.execute("UPDATE discussions SET id=id+?", (_RN_SHIFT,))
+    for old, new in dmap.items():
+        conn.execute("UPDATE discussions SET id=? WHERE id=?", (new, old + _RN_SHIFT))
+    _rn_children(conn, "discussion_replies", "post_id", dmap)
+    summary["discussions"] = len(dmap)
+
+    amap = _rn_map(conn, "articles", "id")
+    conn.execute("UPDATE articles SET id=id+?", (_RN_SHIFT,))
+    for old, new in amap.items():
+        conn.execute("UPDATE articles SET id=? WHERE id=?", (new, old + _RN_SHIFT))
+    _rn_children(conn, "tickets", "article_id", amap)
+    summary["articles"] = len(amap)
+
+    tmap = _rn_map(conn, "tickets", "id")
+    conn.execute("UPDATE tickets SET id=id+?", (_RN_SHIFT,))
+    for old, new in tmap.items():
+        conn.execute("UPDATE tickets SET id=? WHERE id=?", (new, old + _RN_SHIFT))
+    _rn_children(conn, "ticket_replies", "ticket_id", tmap)
+    summary["tickets"] = len(tmap)
+
+    # 6) 通知 / 处罚 / 标签 / 题单（没有外部引用，直接压紧）
+    for tbl in ("notifications", "punishments", "tags", "problem_lists"):
+        mp = _rn_map(conn, tbl, "id")
+        if not mp:
+            continue
+        conn.execute(f"UPDATE {tbl} SET id=id+?", (_RN_SHIFT,))
+        for old, new in mp.items():
+            conn.execute(f"UPDATE {tbl} SET id=? WHERE id=?", (new, old + _RN_SHIFT))
+        summary[tbl] = len(mp)
+    lmap = summary.get("problem_lists", 0)
+    if lmap:
+        pass
+
+    # 7) 自增序列重置到当前最大值
+    for tbl in ("users", "problems", "contests", "submissions", "discussions",
+                "discussion_replies", "articles", "tickets", "ticket_replies",
+                "notifications", "punishments", "tags", "problem_lists",
+                "problem_list_items", "vp_sessions", "rating_history", "hacks"):
+        try:
+            mx = conn.execute(f"SELECT COALESCE(MAX(id),0) FROM {tbl}").fetchone()[0]
+            conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name=?", (mx, tbl))
+        except sqlite3.Error:
+            pass
+    conn.commit()
+    conn.close()
+
+    # 8) 磁盘目录改名：全部先挪到临时名，再落到目标名，避免新旧目录互相占用
+    def _two_phase(pairs):
+        staged = []
+        for src, dst in pairs:
+            if not src.is_dir() or src == dst:
+                continue
+            tmp = src.parent / (".rn_tmp_" + src.name)
+            try:
+                if tmp.exists():
+                    shutil.rmtree(tmp, ignore_errors=True)
+                src.rename(tmp)
+                staged.append((tmp, dst))
+            except OSError:
+                continue
+        for tmp, dst in staged:
+            try:
+                if dst.exists():
+                    shutil.rmtree(dst, ignore_errors=True)
+                tmp.rename(dst)
+            except OSError:
+                pass
+
+    # 用户目录
+    upairs = []
+    for old, new in umap.items():
+        if old == new:
+            continue
+        for d in USERS_DIR.glob(f"{old}_*"):
+            if d.is_dir():
+                upairs.append((d, USERS_DIR / f"{new}_{d.name.split('_', 1)[1]}"))
+    _two_phase(upairs)
+    # 题目目录
+    ppairs = [(problem_dir(old), problem_dir(new)) for old, new in pmap.items() if old != new]
+    _two_phase(ppairs)
+    # 提交目录（位于用户目录下的 submissions/<sid>）
+    spairs = []
+    for old, new in smap.items():
+        if old == new:
+            continue
+        for d in USERS_DIR.glob("*/submissions/%d" % old):
+            spairs.append((d, d.parent / str(new)))
+    _two_phase(spairs)
+    return summary
+
 
 
 def rejudge_one(sid):
@@ -3350,6 +3861,71 @@ def delete_article(aid):
     conn.commit()
     conn.close()
     return True
+
+
+def delete_submission(sid):
+    """删除一条提交（数据库记录 + 代码目录）。"""
+    sid = int(sid or 0)
+    conn = db()
+    s = conn.execute("SELECT id,uid,username FROM submissions WHERE id=?", (sid,)).fetchone()
+    if not s:
+        conn.close()
+        return False, "提交不存在"
+    conn.execute("DELETE FROM submissions WHERE id=?", (sid,))
+    conn.execute("UPDATE hacks SET sid=0 WHERE sid=?", (sid,))
+    conn.commit()
+    conn.close()
+    shutil.rmtree(USERS_DIR / f"{s['uid']}_{s['username']}" / "submissions" / str(sid),
+                  ignore_errors=True)
+    return True, f"已删除提交 #{sid}"
+
+
+def delete_ticket(tid, actor_name=""):
+    """删除工单（连同回复）。管理员在工单详情/列表/批量操作里使用。"""
+    tid = int(tid or 0)
+    conn = db()
+    t = conn.execute("SELECT id,uid,title FROM tickets WHERE id=?", (tid,)).fetchone()
+    if not t:
+        conn.close()
+        return False, "工单不存在"
+    conn.execute("DELETE FROM ticket_replies WHERE ticket_id=?", (tid,))
+    conn.execute("DELETE FROM tickets WHERE id=?", (tid,))
+    conn.commit()
+    conn.close()
+    if t["uid"]:
+        notify(t["uid"], "ticket", f"工单 #{tid}《{t['title']}》已被删除",
+               body=(f"处理人：{actor_name}" if actor_name else ""), link="/tickets")
+    return True, f"已删除工单 #{tid}"
+
+
+def bulk_delete(kind, ids, actor_uid=0, actor_name=""):
+    """批量删除：discussion / article / ticket / submission。返回 (成功数, 失败信息列表)。"""
+    ok, fail = 0, []
+    for i in ids:
+        try:
+            i = int(i)
+        except (TypeError, ValueError):
+            continue
+        if kind == "discussion":
+            delete_post(i, actor_uid=actor_uid, actor_name=actor_name)
+            ok += 1
+        elif kind == "article":
+            good, msg = delete_article(i), ""
+            ok += 1 if good else 0
+        elif kind == "ticket":
+            good, msg = delete_ticket(i, actor_name=actor_name)
+            ok += 1 if good else 0
+            if not good:
+                fail.append(msg)
+        elif kind == "submission":
+            good, msg = delete_submission(i)
+            ok += 1 if good else 0
+            if not good:
+                fail.append(msg)
+        else:
+            fail.append(f"不支持的类型 {kind}")
+            break
+    return ok, fail
 
 
 # ---------- 工单 ----------
@@ -4631,6 +5207,9 @@ def guzhi_rank(limit=100):
 def change_password(uid, old_password, new_password):
     if len(new_password or "") < 6:
         return False, "新密码至少 6 位"
+    new_password, err = validate_password(new_password)
+    if err:
+        return False, err
     if new_password == old_password:
         return False, "新密码不能与旧密码相同"
     conn = db()

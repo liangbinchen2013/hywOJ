@@ -460,11 +460,54 @@ def wrap(cmd, workdir, writable=False, token=None, guard=False, extra_env=None):
     return [BWRAP] + _bwrap_args(workdir, writable, token, extra_env) + ["--"] + argv
 
 
+# ---------- 内存上限采样（MLE 判定）----------
+# RLIMIT_AS 只会让 malloc/mmap 失败：C++ 抛 std::bad_alloc（→ SIGABRT）、C 拿到 NULL
+# 再解引用（→ SIGSEGV）、Python 抛 MemoryError（→ 退出码 1），从退出状态根本分不清
+# 是「内存超限」还是「代码本身 RE」。所以另外用线程每 15ms 读一次 /proc 的 VmHWM
+#（峰值物理内存），一旦达到题目内存限制就杀进程组并判 MLE。
+MEM_INTERVAL = 0.015
+
+
+def _hwm_kb(pid):
+    """读某个进程的峰值物理内存（VmHWM，单位 KB）。"""
+    try:
+        with open("/proc/%d/status" % pid, "rb") as f:
+            for line in f:
+                if line.startswith(b"VmHWM:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def _mem_sampler(root, limit_bytes, stop, state, pgid):
+    """内存看门狗：峰值内存达到限制就杀掉整个容器并记 MLE。"""
+    while not stop.wait(MEM_INTERVAL):
+        peak = 0
+        for p in _tree(root):
+            v = _hwm_kb(p)
+            if v > peak:
+                peak = v
+        if peak > state.get("mem_kb", 0):
+            state["mem_kb"] = peak
+        if limit_bytes and peak * 1024 >= limit_bytes:
+            state["mem_exceeded"] = True
+            _KILLED_BY_US.add(pgid)
+            try:
+                if IS_LINUX:
+                    os.killpg(pgid, SIGKILL)
+                else:
+                    os.kill(pgid, SIGKILL)
+            except OSError:
+                pass
+            return
+
+
 class RunResult:
     """subprocess.CompletedProcess 的轻量替代，附带异常取证信息。"""
 
     def __init__(self, returncode, stdout, stderr, elapsed=0.0, anomalies=None, extra=None,
-                 truncated=False):
+                 truncated=False, memory_peak=0, memory_exceeded=False):
         self.returncode = returncode
         self.stdout = stdout or b""
         self.stderr = stderr or b""
@@ -472,6 +515,8 @@ class RunResult:
         self.anomalies = anomalies or []
         self.extra = extra or {}
         self.truncated = truncated
+        self.memory_peak = memory_peak          # 峰值内存（字节）
+        self.memory_exceeded = memory_exceeded  # 是否因内存超限被杀（MLE）
 
     def __repr__(self):
         return "<RunResult rc=%s %.3fs anomalies=%s>" % (self.returncode, self.elapsed,
@@ -481,9 +526,12 @@ class RunResult:
 class SandboxTimeout(subprocess.TimeoutExpired):
     """超时异常（保留原语义，额外带 anomaly 信息）。"""
 
-    def __init__(self, cmd, timeout, output=None, stderr=None, anomalies=None):
+    def __init__(self, cmd, timeout, output=None, stderr=None, anomalies=None,
+                 memory_peak=0, memory_exceeded=False):
         super().__init__(cmd, timeout, output=output, stderr=stderr)
         self.anomalies = anomalies or []
+        self.memory_peak = memory_peak
+        self.memory_exceeded = memory_exceeded
 
 
 def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
@@ -509,7 +557,11 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
         mem = int(mem_bytes or 0)
         if mem > 0:
             mem = max(64 * 1024 * 1024, min(mem, 4 * 1024 * 1024 * 1024))
-            extra_env["HYWOJ_RL_AS_MB"] = str(mem // (1024 * 1024))
+            # 地址空间上限比题目内存限制略高：真正的 MLE 由内存看门狗（VmHWM 采样）
+            # 在「刚好到限制」时杀掉并判定，RLIMIT_AS 只作为万一采样没赶上的兜底，
+            # 否则程序会先拿到 bad_alloc/SIGSEGV，被误判成 RE。
+            as_mb = (mem + max(64 * 1024 * 1024, mem // 4)) // (1024 * 1024)
+            extra_env["HYWOJ_RL_AS_MB"] = str(min(4096, as_mb))
         if phase == "compile":
             extra_env["HYWOJ_NO_SECCOMP"] = "1"   # 编译器要 fork cc1plus
     else:
@@ -518,7 +570,7 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
                 guard=use_runner or (phase != "compile"), extra_env=extra_env)
     main_exe = _box_path(_resolve_exe(cmd[0]), workdir) if ENABLED else str(cmd[0])
     state = {"peak": 0, "extra": [], "extra_exes": set(), "escalation": set(),
-             "workdir": workdir}
+             "workdir": workdir, "mem_kb": 0, "mem_exceeded": False}
     start = time.time()
     proc = subprocess.Popen(
         argv,
@@ -537,6 +589,13 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
     if ENABLED and monitor and SIDE_CHANNEL:
         watcher = threading.Thread(target=_watch, args=(proc.pid, stop, state, main_exe), daemon=True)
         watcher.start()
+    # 内存看门狗只在国内 Linux 沙箱里跑（开发机退化模式用 rlimit 兜底）
+    mem_guard = None
+    if ENABLED and IS_LINUX and mem_bytes and int(mem_bytes) > 0:
+        mem_guard = threading.Thread(target=_mem_sampler,
+                                     args=(proc.pid, int(mem_bytes), stop, state, proc.pid),
+                                     daemon=True)
+        mem_guard.start()
 
     timed_out = False
     out = err = b""
@@ -607,6 +666,8 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
         stop.set()
         if watcher is not None:
             watcher.join(0.3)
+        if mem_guard is not None:
+            mem_guard.join(0.3)
         # 残留进程：容器退出后理应被内核回收，这里再兜底一次
         leftover = [p for p in _tree(proc.pid) if p != proc.pid] if IS_LINUX else []
         for p in leftover:
@@ -658,9 +719,13 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
                                      {"pids": leftover[:8]}))
     _KILLED_BY_US.discard(proc.pid)
     if timed_out:
-        raise SandboxTimeout(argv, timeout, output=out, stderr=err, anomalies=anomalies)
+        raise SandboxTimeout(argv, timeout, output=out, stderr=err, anomalies=anomalies,
+                             memory_peak=int(state.get("mem_kb", 0)) * 1024,
+                             memory_exceeded=bool(state.get("mem_exceeded")))
     return RunResult(rc, out, err, elapsed, anomalies,
-                     {"peak": state["peak"], "token": token}, truncated=truncated[0])
+                     {"peak": state["peak"], "token": token}, truncated=truncated[0],
+                     memory_peak=int(state.get("mem_kb", 0)) * 1024,
+                     memory_exceeded=bool(state.get("mem_exceeded")))
 
 
 def session_end(job, workdir, threshold_ms=200):

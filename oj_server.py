@@ -17,7 +17,7 @@ MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 
 # 分片上传：浏览器把大 zip 切片后逐片 POST，单片远小于 Cloudflare Quick Tunnel 的
 # ~100MB 单请求上限，因此公网也能传超过 100MB 的数据包（总大小仍受 MAX_UPLOAD_MB 约束）。
-CHUNK_SIZE = 8 * 1024 * 1024
+CHUNK_SIZE = 4 * 1024 * 1024
 UPLOAD_TTL = 2 * 3600          # 未消费的分片临时文件保留时长（秒）
 UPLOAD_MAX_ACTIVE = 3          # 同一用户同时进行中的上传数上限
 _UPLOADS = {}                  # token -> {uid, path, total, got, chunks, ts}
@@ -187,6 +187,8 @@ label{display:block;margin:10px 0 5px;font-weight:600;color:#475569;font-size:14
 .st{font-weight:700;padding:2px 8px;border-radius:4px;font-size:13px}
 .st.AC{color:#1f7a45} .st.WA{color:#b3253f} .st.TLE{color:#c2760b}
 .st.CE{color:#8e24aa} .st.RE{color:#d32f2f} .st.OLE{color:#b26a00} .st.PENDING{color:#64748b}
+.st.MLE{color:#7b1fa2}
+pre.errout{max-height:240px;overflow:auto;white-space:pre-wrap}
 .st.CANCELLED{color:#64748b;background:rgba(100,116,139,.12);border-radius:4px}
 pre{background:#0f1b2d;color:#dbe6f5;padding:13px;border-radius:6px;overflow-x:auto;font-size:13px;line-height:1.5}
 .desc{margin:8px 0}
@@ -249,7 +251,7 @@ pre{background:#0f1b2d;color:#dbe6f5;padding:13px;border-radius:6px;overflow-x:a
 .jobbox{background:rgba(77,210,122,.14);border-left:3px solid #2f6db5;padding:10px 14px;border-radius:4px;margin:10px 0;font-size:13px}
 .banned{color:#b3253f;font-weight:600}
 /* 洛谷八档难度配色 */
-.tag.diff{color:#fff;font-weight:600}
+.tag.diff{color:#fff;font-weight:600;white-space:nowrap}
 .tag.diff-0{background:#e53935}.tag.diff-1{background:#fb8c00}.tag.diff-2{background:#fdd835;color:#5d4037}
 .tag.diff-3{background:#43a047}.tag.diff-4{background:#00acc1}.tag.diff-5{background:#1e88e5}
 .tag.diff-6{background:#8e24aa}.tag.diff-7,.tag.diff-8{background:#212121}
@@ -639,10 +641,11 @@ __sampleRenumber();
 </script>"""
 
 
-# 大文件分片上传：>8MB 的 zip 由浏览器切片，绕过 Cloudflare 单请求 ~100MB 的限制
+# 大文件分片上传：>4MB 的 zip 由浏览器切片，每片一个 4MB 请求
+# （Cloudflare 对单请求体积敏感，>4MB 容易触发盾/502，所以片要小；每片失败自动重试）
 CHUNK_UPLOAD_JS = """<script>
 (function(){
-  var CHUNK = 8 * 1024 * 1024;
+  var CHUNK = 4 * 1024 * 1024;
   function say(form, t){ var s = form.querySelector('.up-status'); if (s) { s.textContent = t; } }
   function mb(n){ return (n / 1048576).toFixed(1) + ' MB'; }
   function ask(form){
@@ -668,11 +671,24 @@ CHUNK_UPLOAD_JS = """<script>
       var n = Math.ceil(f.size / size);
       for (var i = 0; i < n; i++) {
         var blob = f.slice(i * size, Math.min(f.size, (i + 1) * size));
-        var res = await fetch('/upload/chunk?token=' + encodeURIComponent(token) + '&index=' + i,
-          {method:'POST', credentials:'same-origin',
-           headers:{'Content-Type':'application/octet-stream'}, body: blob});
-        var jj = await jget(res);
-        if (!jj.ok) { throw new Error(jj.msg || '分片上传失败'); }
+        var jj = null, lastErr = null;
+        for (var attempt = 0; attempt < 3; attempt++) {
+          try {
+            var res = await fetch('/upload/chunk?token=' + encodeURIComponent(token) + '&index=' + i,
+              {method:'POST', credentials:'same-origin',
+               headers:{'Content-Type':'application/octet-stream'}, body: blob});
+            jj = await jget(res);
+            if (jj.ok) { break; }
+            lastErr = new Error(jj.msg || ('服务器返回 HTTP ' + res.status));
+          } catch (e2) { lastErr = e2; }
+          jj = null;
+          say(form, '第 ' + (i + 1) + ' 片失败，正在重试（' + (attempt + 1) + '/3）…');
+          await new Promise(function(t){ setTimeout(t, 700 * (attempt + 1)); });
+        }
+        if (!jj || !jj.ok) {
+          throw new Error('第 ' + (i + 1) + '/' + n + ' 片上传失败：' +
+                          ((lastErr && lastErr.message) || '网络错误') + '（已重试 3 次）');
+        }
         say(form, '正在上传 ' + Math.floor((i + 1) * 100 / n) + '%（' + (i + 1) + '/' + n + ' 片）');
       }
       var fr = await fetch('/upload/finish?token=' + encodeURIComponent(token),
@@ -1009,6 +1025,24 @@ class Handler(BaseHTTPRequestHandler):
         self._multi = urllib.parse.parse_qs(raw, keep_blank_values=True)
         return {k: v[0] for k, v in self._multi.items()}
 
+    def client_ip(self):
+        """真实访客 IP。
+
+        公网链路是 cloudflared → nginx(127.0.0.1) → OJ，nginx 已用 real_ip 还原并写入
+        X-Real-IP；只有请求确实来自本机回环时才采信这些头，避免直连时伪造 IP。
+        """
+        addr = ""
+        try:
+            addr = self.client_address[0]
+        except (IndexError, TypeError, AttributeError):
+            pass
+        if addr in ("127.0.0.1", "::1", "localhost"):
+            for h in ("X-Real-IP", "CF-Connecting-IP", "X-Forwarded-For"):
+                v = (self.headers.get(h) or "").strip()
+                if v:
+                    return v.split(",")[0].strip()[:64]
+        return (addr or "")[:64]
+
     def current_user(self):
         cookie = self.headers.get("Cookie", "")
         token = ""
@@ -1305,18 +1339,50 @@ class Handler(BaseHTTPRequestHandler):
         return m
 
     def visible(self, user, kind, ident):
-        """按域判断当前用户能否看到该题目/比赛。"""
-        d = (core.get_problem_domain(ident) if kind == "problem"
-             else core.get_contest_domain(ident))
-        return core.can_see(user, d)
+        """按域判断当前用户能否看到该题目/比赛。
+
+        隐藏域对「作者本人」与「有对应管理权限的人（题管/赛管）」同样可见，
+        不再只有超级管理员能看。
+        """
+        try:
+            ident = int(ident or 0)
+        except (TypeError, ValueError):
+            return False
+        conn = core.db()
+        if kind == "problem":
+            row = conn.execute("SELECT domain,owner_uid FROM problems WHERE id=?", (ident,)).fetchone()
+            perm = "problem"
+        else:
+            row = conn.execute("SELECT domain,owner_uid FROM contests WHERE id=?", (ident,)).fetchone()
+            perm = "contest"
+        conn.close()
+        if not row:
+            return False
+        return core.can_see(user, row["domain"], row["owner_uid"], perm)
+
+    def see(self, user, row, perm=None):
+        """列表里按行判断可见性（行需含 domain 与 owner_uid）。"""
+        return core.can_see_row(user, row, perm)
 
     def do_GET(self):
         import traceback
         path = urllib.parse.urlparse(self.path).path
         if not path.startswith("/static/"):
             _auto_rating_tick()
+        if not path.startswith("/static/") and core.ip_banned(self.client_ip()):
+            return self.send(403, page("访问受限",
+                '<div class="card"><h1>访问受限</h1>'
+                f'<p>你的 IP（<code>{esc(self.client_ip())}</code>）已被本站封禁。</p>'
+                '<p class="meta">如有异议，请通过其它网络访问并提交申诉。</p></div>', None))
         try:
             self.route_get(path)
+        except ValueError as e:
+            # URL 里的编号参数被塞了非数字（典型：?problem_id=1 OR 1=1）
+            traceback.print_exc()
+            return self.send(400, page("参数错误",
+                f'<div class="card"><h1>参数格式不正确</h1>'
+                f'<p class="meta">{esc(e)}</p>'
+                f'<p><a class="btn grey sm" href="/">返回首页</a></p></div>', None))
         except Exception as e:
             traceback.print_exc()
             self.send(500, page("错误", f'<div class="card"><h1>服务器错误</h1><pre>{esc(e)}</pre></div>'))
@@ -1325,6 +1391,10 @@ class Handler(BaseHTTPRequestHandler):
         import traceback
         path = urllib.parse.urlparse(self.path).path
         _auto_rating_tick()
+        if core.ip_banned(self.client_ip()):
+            return self.send(403, page("访问受限",
+                '<div class="card"><h1>访问受限</h1>'
+                f'<p>你的 IP（<code>{esc(self.client_ip())}</code>）已被本站封禁。</p></div>', None))
         try:
             self.route_post(path)
         except RequestTooLarge:
@@ -1400,6 +1470,8 @@ class Handler(BaseHTTPRequestHandler):
             q = self.params()
             board = q.get("board", "").strip()
             pid_filter = q.get("problem_id", "").strip()
+            if not pid_filter.isdigit():      # 非法题号直接忽略筛选，不抛异常
+                pid_filter = ""
             posts = core.list_posts(board if board in ("academic", "problem", "notice") else None,
                                     pid_filter or None, limit=1000000)
             posts, pager = self.paginate(posts)
@@ -1427,9 +1499,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.need_login(user):
                 conn.close()
                 return
-            rows = c.execute("SELECT id,title,domain FROM problems ORDER BY id").fetchall()
+            rows = c.execute("SELECT id,title,domain,owner_uid FROM problems ORDER BY id").fetchall()
             opts = "".join(f'<option value="{r["id"]}">{r["id"]}. {esc(r["title"])}</option>'
-                           for r in rows if core.can_see(user, r["domain"]))
+                           for r in rows if core.can_see_row(user, r, "problem"))
             notice_opt = '<option value="notice">站务板（发布公告，所有人可见）</option>' if core.has_perm(user, "discuss") else ""
             if core.is_muted(user):
                 body = (f'<h1>发表讨论</h1><div class="mutebox"><b>你当前处于禁言状态（{esc(core.mute_left_text(user))}）</b>'
@@ -1505,9 +1577,16 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
                 return self.send(303, "", headers=[("Location", "/")])
             # 公网与内网均开放自助注册（用户要求）
-            body = """<div class="card" style="max-width:440px;margin:40px auto"><h1>注册</h1>
-<form method="post" action="/register"><label>用户名</label><input name="username" required>
-<label>昵称</label><input name="nickname"><label>密码</label><input name="password" type="password" required>
+            body = """<div class="card" style="max-width:460px;margin:40px auto"><h1>注册</h1>
+<form method="post" action="/register">
+<label>用户名</label><input name="username" required pattern="[A-Za-z0-9_.\\-]{2,24}"
+  title="只能包含英文字母、数字、下划线、短横线、点，长度 2~24 位">
+<p class="meta" style="margin:-4px 0 10px">只能包含英文字母、数字、下划线、短横线、点，长度 2~24 位；不能含中文或 / \\ ? ! 等特殊字符（会影响文件路径）。</p>
+<label>昵称</label><input name="nickname" maxlength="24">
+<p class="meta" style="margin:-4px 0 10px">可选，显示用，可用中文。留空则与用户名相同。</p>
+<label>密码</label><input name="password" type="password" required pattern="[A-Za-z0-9]{6,32}"
+  title="只能包含英文字母与数字，长度 6~32 位">
+<p class="meta" style="margin:-4px 0 10px">只能包含英文字母与数字，长度 6~32 位；不能含中文或特殊字符。</p>
 <div style="margin-top:16px"><button class="btn" type="submit">注册</button></div></form></div>"""
             conn.close()
             return self.send(200, page("注册", body, user, ""))
@@ -1622,9 +1701,9 @@ class Handler(BaseHTTPRequestHandler):
             prob_opts = "".join(
                 f'<option value="{r["id"]}" {"selected" if pre_pid.isdigit() and int(pre_pid)==r["id"] else ""}>'
                 f'{r["id"]}. {esc(r["title"])}</option>'
-                for r in c.execute("""SELECT p.id,p.title,p.domain,p.allow_solution FROM problems p
+                for r in c.execute("""SELECT p.id,p.title,p.domain,p.allow_solution,p.owner_uid FROM problems p
                                       ORDER BY p.id""").fetchall()
-                if core.can_see(user, r["domain"]))
+                if core.can_see_row(user, r, "problem"))
             # 只有管理员能设域；普通用户发的一律公开
             dom_field = self.domain_select("public") if core.has_any_perm(user) else ""
             body = f"""<h1>写文章</h1>
@@ -1661,8 +1740,8 @@ class Handler(BaseHTTPRequestHandler):
             prob_opts = "".join(
                 f'<option value="{r["id"]}" {"selected" if str(r["id"])==str(a["problem_id"]) else ""}>'
                 f'{r["id"]}. {esc(r["title"])}</option>'
-                for r in c.execute("SELECT id,title,domain FROM problems ORDER BY id").fetchall()
-                if core.can_see(user, r["domain"]))
+                for r in c.execute("SELECT id,title,domain,owner_uid FROM problems ORDER BY id").fetchall()
+                if core.can_see_row(user, r, "problem"))
             cur_dom = (a["domain"] if "domain" in a.keys() else "public") or "public"
             dom_field = self.domain_select(cur_dom) if core.has_any_perm(user) else ""
             body = f"""<h1>编辑文章 #{aid}</h1>
@@ -1807,11 +1886,11 @@ class Handler(BaseHTTPRequestHandler):
             prob_opts = "".join(
                 f'<option value="{r["id"]}" {"selected" if str(r["id"]) == preselect_pid else ""}>'
                 f'{r["id"]}. {esc(r["title"])}</option>'
-                for r in c.execute("SELECT id,title,domain FROM problems ORDER BY id").fetchall()
-                if core.can_see(user, r["domain"]))
+                for r in c.execute("SELECT id,title,domain,owner_uid FROM problems ORDER BY id").fetchall()
+                if core.can_see_row(user, r, "problem"))
             ct_opts = "".join(f'<option value="{r["id"]}">{r["id"]}. {esc(r["title"])}</option>'
-                              for r in c.execute("SELECT id,title,domain FROM contests ORDER BY id DESC").fetchall()
-                              if core.can_see(user, r["domain"]))
+                              for r in c.execute("SELECT id,title,domain,owner_uid FROM contests ORDER BY id DESC").fetchall()
+                              if core.can_see_row(user, r, "contest"))
             improve_opts = "".join(f'<option value="{k}">{esc(v)}</option>'
                                    for k, v in core.PROBLEM_IMPROVE_ITEMS)
             perm_opts = "".join(
@@ -1903,8 +1982,8 @@ ticketKind(document.getElementById('kindSel').value);
             pid_rel = int(t["problem_id"] or 0)
             cid_rel = int(t["contest_id"] or 0)
             if pid_rel:
-                prow = c.execute("SELECT title,domain FROM problems WHERE id=?", (pid_rel,)).fetchone()
-                ptitle = (esc(prow["title"]) if prow and core.can_see(user, prow["domain"])
+                prow = c.execute("SELECT title,domain,owner_uid FROM problems WHERE id=?", (pid_rel,)).fetchone()
+                ptitle = (esc(prow["title"]) if prow and core.can_see_row(user, prow, "problem")
                           else "（题目不可见或已删除）")
                 rel_info += (f'<div class="rulebox"><b>相关题目：</b>'
                              f'<a href="/problem/{pid_rel}">#{pid_rel} {ptitle}</a>')
@@ -1924,8 +2003,8 @@ ticketKind(document.getElementById('kindSel').value);
                 else:
                     rel_info += ('<div class="rulebox"><b>相关文章：</b>（文章已删除）</div>')
             if cid_rel:
-                crow = c.execute("SELECT title,domain FROM contests WHERE id=?", (cid_rel,)).fetchone()
-                ctitle = (esc(crow["title"]) if crow and core.can_see(user, crow["domain"])
+                crow = c.execute("SELECT title,domain,owner_uid FROM contests WHERE id=?", (cid_rel,)).fetchone()
+                ctitle = (esc(crow["title"]) if crow and core.can_see_row(user, crow, "contest")
                           else "（比赛不可见或已删除）")
                 rel_info += (f'<div class="rulebox"><b>相关比赛：</b>'
                              f'<a href="/contest/{cid_rel}">#{cid_rel} {ctitle}</a></div>')
@@ -1957,6 +2036,10 @@ ticketKind(document.getElementById('kindSel').value);
                     admin_box += f"""<form class="inline" method="post" action="/admin/mute_user" onsubmit="return confirm('禁言该用户？禁言期间不能发讨论与普通工单。')">
 <input type="hidden" name="uid" value="{t['uid']}"><input type="hidden" name="back" value="/ticket/{tid}">
 <input type="hidden" name="days" value="7"><button class="btn orange sm" type="submit">禁言 7 天</button></form>"""
+                admin_box += f"""<form class="inline" method="post" action="/admin/delete_ticket"
+  onsubmit="return confirm('删除工单 #{tid}？工单与其全部回复都会被删除，且不可恢复。')">
+<input type="hidden" name="tid" value="{tid}"><input type="hidden" name="back" value="/manage">
+<button class="btn red sm" type="submit">删除工单</button></form>"""
                 admin_box += "</div></div>"
             body = f"""<div class="tabs"><a class="tab sel" href="/ticket/{tid}">工单 #{tid}</a>
 <a class="tab" href="/tickets">返回列表</a></div>
@@ -2007,7 +2090,7 @@ ticketKind(document.getElementById('kindSel').value);
             cards = ""
             for l in rows:
                 items = [i for i in core.list_items(l["id"])
-                         if i["title"] and core.can_see(user, i["domain"] or "public")]
+                         if i["title"] and core.can_see_row(user, i, "problem")]
                 done = sum(1 for i in items if i["problem_id"] in passed)
                 total = len(items)
                 pct = int(done * 100 / total) if total else 0
@@ -2068,12 +2151,12 @@ ticketKind(document.getElementById('kindSel').value);
         if m:
             lid = int(m.group(1))
             l = core.get_list(lid)
-            if not l or not core.can_see(user, l["domain"]):
+            if not l or not core.can_see(user, l["domain"], l["owner_uid"], "problem"):
                 conn.close()
                 return self.send(404, page("404", "<div class='card'>题单不存在</div>", user))
             can_edit = bool(user and (user["uid"] == l["owner_uid"] or core.has_perm(user, "problem")))
             items = [i for i in core.list_items(lid)
-                     if i["title"] and core.can_see(user, i["domain"] or "public")]
+                     if i["title"] and core.can_see_row(user, i, "problem")]
             passed = core.user_ac_pids(user["uid"]) if user else set()
             trs = ""
             first_unsolved, done = None, 0
@@ -2150,7 +2233,7 @@ ticketKind(document.getElementById('kindSel').value);
 <div class="card"><h2>修改密码</h2>
 <form method="post" action="/settings/password">
 <label>当前密码</label><input type="password" name="old_password" required autocomplete="current-password">
-<label>新密码（至少 6 位）</label><input type="password" name="new_password" required autocomplete="new-password">
+<label>新密码（6~32 位，只能英文与数字）</label><input type="password" name="new_password" required autocomplete="new-password">
 <label>确认新密码</label><input type="password" name="confirm_password" required autocomplete="new-password">
 <p class="meta" style="margin-top:6px">修改成功后，其它设备上的登录状态会全部失效，当前浏览器保持登录。</p>
 <div style="margin-top:12px"><button class="btn" type="submit">修改密码</button></div></form></div>
@@ -2178,7 +2261,7 @@ ticketKind(document.getElementById('kindSel').value);
             where = (" WHERE " + " AND ".join(conds)) if conds else ""
             rows = [r for r in c.execute("SELECT p.*,u.nickname FROM problems p JOIN users u ON p.owner_uid=u.uid"
                                           + where + " ORDER BY p.id", vals).fetchall()
-                    if core.can_see(user, r["domain"])]
+                    if core.can_see_row(user, r, "problem")]
             is_admin = core.has_perm(user, "problem")
             # 当前用户的通过情况：AC 过的题打勾、提交过但没 AC 打叉、没提交过打横杠
             status_map = {}
@@ -2274,6 +2357,19 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
             conn.close()
             return self.send(200, page("标签管理", body, user, "problems", extra_script=script))
 
+        m = re.fullmatch(r"/problem/(\d+)/src", path)
+        if m:
+            pid = int(m.group(1))
+            conn.close()
+            if not self.visible(user, "problem", pid):
+                return self.send(404, "not found", "text/plain; charset=utf-8")
+            f = core.problem_dir(pid) / "statement.md"
+            try:
+                text = f.read_text(encoding="utf-8")
+            except OSError:
+                return self.send(404, "not found", "text/plain; charset=utf-8")
+            return self.send(200, text, "text/plain; charset=utf-8")
+
         if re.fullmatch(r"/problem/\d+", path):
             pid = int(path.split("/")[-1])
             filedata = core.read_problem_files(pid, skip_big=core.DATA_INLINE_LIMIT)
@@ -2281,7 +2377,7 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
                 conn.close()
                 return self.send(404, page("404", "<div class='card'>题目不存在</div>", user))
             dom = core.get_problem_domain(pid)
-            if not core.can_see(user, dom):
+            if not self.visible(user, "problem", pid):
                 conn.close()
                 return self.hidden_404(user, "题目")
             dom_badge = self.domain_badge(dom) if core.has_perm(user, "problem") else ""
@@ -2341,6 +2437,9 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
                                  "FROM submissions WHERE problem_id=?", (pid,)).fetchone()
             n_sub, n_ac = (sub_stat["n"] or 0), (sub_stat["ac"] or 0)
             main_cards = ""
+            if st.get("background"):
+                main_cards += (f'<div class="card"><h3>题目背景</h3>'
+                               f'<div class="desc md-body">{core.md_render(st.get("background", ""))}</div></div>')
             for heading, key in (("题目描述", "description"), ("输入格式", "input_desc"), ("输出格式", "output_desc")):
                 if st.get(key):
                     main_cards += (f'<div class="card"><h3>{heading}</h3>'
@@ -2370,7 +2469,8 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <div class="side-links"><a href="/problem/{pid}?tab=submit{cq}">提交代码</a>
 <a href="/problem/{pid}/submissions">本题记录</a>
 <a href="/ide/{pid}{('?contest=' + str(contest_id)) if contest_id else ''}">半屏 IDE</a>
-{(f'<a href="/problem/{pid}/solutions{sol_q}">查看题解</a>' if not sol_blocked else '<span class="meta">题解赛后开放</span>')}</div></div>
+{(f'<a href="/problem/{pid}/solutions{sol_q}">查看题解</a>' if not sol_blocked else '<span class="meta">题解赛后开放</span>')}
+<button class="btn grey sm" type="button" onclick="ojCopyMd(this)" style="margin-top:6px">复制 Markdown 源码</button></div></div>
 <div class="card"><h3>标签</h3>{self.tag_badges(meta.get('tags', ''))}</div>
 {list_box}
 <div class="card"><h3>相关讨论</h3><p class="meta">题目版讨论，欢迎提问交流；题面、数据或 SPJ 需要完善可提交工单。</p>
@@ -2380,6 +2480,21 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
             sol_notice = (f'<div class="warnbox">{esc(sol_reason)}</div>' if sol_blocked else '')
             body = tabs + sol_notice + f"""<div class="card page-head"><h1>{pid}. {esc(title)} {dom_badge}</h1>{stats}</div>
 <div class="detail-grid"><div class="detail-main">{main_cards}</div>{side}</div>"""
+            body += f"""<script>
+function ojCopyMd(btn){{
+  var old = btn.textContent;
+  fetch('/problem/{pid}/src').then(function(r){{ return r.text(); }}).then(function(t){{
+    if (navigator.clipboard && navigator.clipboard.writeText) {{ return navigator.clipboard.writeText(t); }}
+    var ta = document.createElement('textarea');
+    ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+  }}).then(function(){{
+    btn.textContent = '已复制'; setTimeout(function(){{ btn.textContent = old; }}, 1500);
+  }}).catch(function(){{
+    window.open('/problem/{pid}/src', '_blank');
+  }});
+}}
+</script>"""
             conn.close()
             return self.send(200, page(title, body, user, "problems"))
 
@@ -2392,7 +2507,7 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
             meta, st, cfg, cases = filedata
             meta = self.view_meta(c, pid, meta)
             dom = core.get_problem_domain(pid)
-            if not core.can_see(user, dom):
+            if not self.visible(user, "problem", pid):
                 conn.close()
                 return self.hidden_404(user, "题目")
             is_admin = core.has_perm(user, "problem")
@@ -2424,6 +2539,7 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <label>标签（从预设标签库勾选，避免分隔符不统一）</label>
 <div style="background:#f7f9fa;border-radius:6px;padding:12px">{self.tag_checkboxes(meta.get('tags',''))}</div>
 <label class="chk"><input type="checkbox" name="allow_solution" value="1" {'checked' if allow_sol else ''}> 开放题解通道（允许提交本题题解；题库列表会显示 ✓/✗）</label>
+<label>题目背景（可选，展示在题面最上方）</label><textarea name="background" rows="3">{esc(st.get('background',''))}</textarea>
 <label>题目描述（洛谷格式 Markdown）</label><textarea name="description" rows="10">{esc(st.get('description',''))}</textarea>
 <div class="row"><div><label>输入格式</label><textarea name="input_desc" rows="3">{esc(st.get('input_desc',''))}</textarea></div>
 <div><label>输出格式</label><textarea name="output_desc" rows="3">{esc(st.get('output_desc',''))}</textarea></div></div>
@@ -2548,6 +2664,9 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
                                 f'<div class="sp-col"><div class="sp-label">{slabel} · 输出</div>'
                                 f'<pre>{esc(x[1])}</pre></div></div>')
             secs = ""
+            if st.get("background"):
+                secs += (f'<h3>题目背景</h3>'
+                         f'<div class="desc md-body">{core.md_render(st.get("background", ""))}</div>')
             for heading, key in (("题目描述", "description"), ("输入格式", "input_desc"),
                                  ("输出格式", "output_desc")):
                 if st.get(key):
@@ -2589,6 +2708,40 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <script>
 var editor=CodeMirror.fromTextArea(document.getElementById('code'),{
   mode:'text/x-c++src',theme:'material-darker',lineNumbers:true,indentUnit:4,lineWrapping:false});
+/* 括号 / 引号自动配对：输入 ( [ { " ' 时补全右半边，光标停在中间；
+   再输入右半边则直接跳过；成对时按退格一起删除。选中一段文字再按左括号会包住它。 */
+(function(cm){
+  var pairs={'(':')','[':']','{':'}','"':'"',"'":"'"};
+  function closer(ch){
+    var c=cm.getCursor(), line=cm.getLine(c.line)||'';
+    if(line.charAt(c.ch)===ch){ cm.setCursor({line:c.line,ch:c.ch+1}); }
+    else { cm.replaceSelection(ch); }
+  }
+  function opener(ch){
+    var sel=cm.getSelection();
+    if(sel){ cm.replaceSelection(ch+sel+pairs[ch]); return; }
+    var c=cm.getCursor(), line=cm.getLine(c.line)||'';
+    var next=line.charAt(c.ch);
+    if(next && " \t\r\n)]}>.,;:".indexOf(next) < 0){ cm.replaceSelection(ch); return; }
+    cm.replaceSelection(ch+pairs[ch]);
+    cm.setCursor({line:c.line,ch:c.ch+1});
+  }
+  function backspace(cm){
+    var c=cm.getCursor(), line=cm.getLine(c.line)||'';
+    var prev=line.charAt(c.ch-1), next=line.charAt(c.ch);
+    if(pairs[prev]&&pairs[prev]===next){
+      cm.replaceRange('',{line:c.line,ch:c.ch-1},{line:c.line,ch:c.ch+1});
+    } else { cm.execCommand('delCharBefore'); }
+  }
+  var keys={};
+  Object.keys(pairs).forEach(function(k){
+    keys[k]=function(){opener(k);};
+    keys[pairs[k]]=function(){closer(pairs[k]);};
+  });
+  keys['Backspace']=backspace;
+  keys['Enter']='newlineAndIndent';
+  cm.addKeyMap(keys);
+})(editor);
 document.getElementById('lang').addEventListener('change',function(){
   var v=this.value;
   editor.setOption('mode', v==='python3'?'text/x-python':(v==='plusc'?'text/x-c':'text/x-c++src'));
@@ -2613,9 +2766,9 @@ document.getElementById('submitBtn').onclick=function(){
 
         if path == "/submit":
             pid = self.params().get("problem_id", "")
-            rows = c.execute("SELECT id,title,domain FROM problems ORDER BY id").fetchall()
+            rows = c.execute("SELECT id,title,domain,owner_uid FROM problems ORDER BY id").fetchall()
             opts = "".join(f'<option value="{r["id"]}" {"selected" if str(r["id"])==str(pid) else ""}>{r["id"]}. {esc(r["title"])}</option>'
-                           for r in rows if core.can_see(user, r["domain"]))
+                           for r in rows if core.can_see_row(user, r, "problem"))
             langs = "".join(f'<option value="{k}">{v["name"]}</option>' for k, v in core.LANGS.items())
             body = f"""<div class="tabs"><a class="tab sel" href="/submit">提交代码</a>
 <a class="tab" href="/submissions">我的提交</a></div>
@@ -2636,7 +2789,7 @@ document.getElementById('submitBtn').onclick=function(){
                     ORDER BY ct.id DESC""", (kw, kw, kw)).fetchall()
             else:
                 rows = c.execute("SELECT ct.*,u.nickname FROM contests ct JOIN users u ON ct.owner_uid=u.uid ORDER BY ct.id DESC").fetchall()
-            rows = [r for r in rows if core.can_see(user, r["domain"])]
+            rows = [r for r in rows if core.can_see_row(user, r, "contest")]
             is_admin = core.has_perm(user, "problem")
             rows, pager = self.paginate(rows)
             cards = ""
@@ -2672,7 +2825,7 @@ document.getElementById('submitBtn').onclick=function(){
             if not core.has_perm(user, "contest") and user["uid"] != ct["owner_uid"]:
                 conn.close()
                 return self.send(403, page("403", "<div class='card'><h1>无权限</h1><p>只能编辑自己创建的比赛</p></div>", user))
-            if not core.can_see(user, ct["domain"]):
+            if not self.visible(user, "contest", cid):
                 conn.close()
                 return self.hidden_404(user, "比赛")
             is_admin = core.has_perm(user, "contest")
@@ -2681,8 +2834,8 @@ document.getElementById('submitBtn').onclick=function(){
             chosen = s["pids"]
             plist, score_rows = "", ""
             for pid in chosen:
-                pp = c.execute("SELECT id,title,tags,difficulty,domain FROM problems WHERE id=?", (pid,)).fetchone()
-                if not pp or not core.can_see(user, pp["domain"]):
+                pp = c.execute("SELECT id,title,tags,difficulty,domain,owner_uid FROM problems WHERE id=?", (pid,)).fetchone()
+                if not pp or not core.can_see_row(user, pp, "problem"):
                     continue
                 remove_btn = (f'<form class="inline" method="post" action="/contest/{cid}/remove_problem" '
                               f'onsubmit="return confirm(\'移除赛题 #{pid}？\')">'
@@ -2756,7 +2909,7 @@ document.getElementById('submitBtn').onclick=function(){
             if not ct:
                 conn.close()
                 return self.send(404, page("404", "<div class='card'>比赛不存在</div>", user))
-            if not core.can_see(user, ct["domain"]):
+            if not core.can_see_row(user, ct, "contest"):
                 conn.close()
                 return self.hidden_404(user, "比赛")
             dom_badge = self.domain_badge(ct["domain"]) if core.has_perm(user, "contest") else ""
@@ -2794,8 +2947,8 @@ document.getElementById('submitBtn').onclick=function(){
                 rows_html = ""
                 show_full = cs["rule"] != "icpc"
                 for pid in cs["pids"]:
-                    pp = c.execute("SELECT id,title,tags,difficulty,domain FROM problems WHERE id=?", (pid,)).fetchone()
-                    if not pp or not core.can_see(user, pp["domain"]):
+                    pp = c.execute("SELECT id,title,tags,difficulty,domain,owner_uid FROM problems WHERE id=?", (pid,)).fetchone()
+                    if not pp or not core.can_see_row(user, pp, "problem"):
                         continue
                     remove_btn = ""
                     if can_manage:
@@ -2837,7 +2990,7 @@ document.getElementById('submitBtn').onclick=function(){
             n_prob = 0
             for pid in [x.strip() for x in ct["problem_ids"].split(",") if x.strip()]:
                 pp = c.execute("SELECT domain FROM problems WHERE id=?", (pid,)).fetchone()
-                if pp and core.can_see(user, pp["domain"]):
+                if pp and core.can_see_row(user, pp, "problem"):
                     n_prob += 1
             n_sub = c.execute("SELECT COUNT(*) FROM submissions WHERE contest_id=?", (cid,)).fetchone()[0]
             top = f"""<div class="card page-head"><div><h1>{esc(ct['title'])} {self.rule_badge(ct)}{dom_badge}</h1>
@@ -2924,9 +3077,9 @@ document.getElementById('submitBtn').onclick=function(){
             if status:
                 conds.append("s.status=?"); vals.append(status)
             where = (" WHERE " + " AND ".join(conds)) if conds else ""
-            rows = [r for r in c.execute(f"""SELECT s.*,p.title,p.domain FROM submissions s LEFT JOIN problems p ON s.problem_id=p.id
+            rows = [r for r in c.execute(f"""SELECT s.*,p.title,p.domain,p.owner_uid AS owner_uid FROM submissions s LEFT JOIN problems p ON s.problem_id=p.id
                 {where} ORDER BY s.id DESC""", vals).fetchall()
-                if core.can_see(user, r["domain"])]
+                if core.can_see_row(user, r, "problem")]
             rows, pager = self.paginate(rows)
             trs = ""
             for r in rows:
@@ -2939,7 +3092,7 @@ document.getElementById('submitBtn').onclick=function(){
 <td><a href="/submissions?status={st}">{st_html}</a></td><td>{esc(score_txt)}</td><td>{r['runtime']}ms</td>
 <td class="meta">{r['created_at']}</td></tr>"""
             st_opts = "".join(f'<option value="{s}" {"selected" if s==status else ""}>{s or "全部"}</option>'
-                              for s in ["", "AC", "WA", "TLE", "OLE", "CE", "RE", "PENDING"])
+                              for s in ["", "AC", "WA", "TLE", "OLE", "MLE", "CE", "RE", "PENDING"])
             body = f"""<h1>提交记录</h1>
 <div class="card"><form method="get" action="/submissions" class="row" style="align-items:end">
 <div><label>UID</label><input name="uid" value="{esc(uid)}" placeholder="用户 UID"></div>
@@ -3009,6 +3162,9 @@ document.getElementById('submitBtn').onclick=function(){
                         line, col, exp_s, got_s = _first_diff(r.get("expected", ""), r.get("got", ""))
                         extra = (f"<p class='meta'>第 {line} 行第 {col} 列：期望 <code>{esc(exp_s)}</code>，"
                                  f"实际 <code>{esc(got_s)}</code></p>")
+                    if r.get("stderr"):
+                        extra += ("<p class='meta'>运行时错误信息：</p>"
+                                  f"<pre class='errout'>{esc(r['stderr'])}</pre>")
                     detail_html += f"""<h3>测试点 {r['case']} · <span class="st {r['status']}">{esc(core.status_text(r['status']))}</span> · {r.get('score',0)}分 · {r.get('runtime',0)}ms</h3>{extra}"""
                 if detail.get("text"):
                     detail_html += f"<pre>{esc(detail['text'])}</pre>"
@@ -3214,6 +3370,7 @@ document.getElementById('submitBtn').onclick=function(){
 <div style="background:#f7f9fa;border-radius:6px;padding:12px">{self.tag_checkboxes("")}</div>
 <label>计分方式</label><select name="scoring"><option value="average">均分（每题100分平分）</option><option value="custom">自定义（测试数据里指定）</option></select>
 <label class="chk"><input type="checkbox" name="allow_solution" value="1" checked> 开放题解通道（允许提交本题题解；题库列表会显示 ✓/✗）</label>
+<label>题目背景（可选，展示在题面最上方）</label><textarea name="background" rows="3"></textarea>
 <label>题目描述（支持洛谷格式 Markdown 与 $LaTeX$ 公式）</label><textarea name="description" rows="5"></textarea>
 <div class="row"><div><label>输入格式</label><textarea name="input_desc" rows="3"></textarea></div>
 <div><label>输出格式</label><textarea name="output_desc" rows="3"></textarea></div></div>
@@ -3375,7 +3532,9 @@ document.getElementById('submitBtn').onclick=function(){
                                 f'<option value="50">扣 50 分</option><option value="100">扣至 0</option></select>'
                                 f'<input name="reason" placeholder="处罚原因（可选）" style="width:130px;display:inline-block;padding:4px 6px">'
                                 f'<button class="btn red sm" type="submit">处罚</button></form>')
-                user_rows += f"""<tr><td>{u['uid']}</td><td>{self.shown(u)}</td><td>{esc(u['nickname'])}</td>
+                chk = ('<td><input type="checkbox" form="bulkUsers" name="uids" value="%d"></td>' % u["uid"]
+                       if not (u["is_admin"] or u["uid"] == 1) else "<td></td>")
+                user_rows += f"""<tr>{chk}<td>{u['uid']}</td><td>{self.shown(u)}</td><td>{esc(u['nickname'])}</td>
 <td>{st}{mute_tag}{cheat_tag}</td><td>{credit_html}</td><td class="meta">{u['created_at']}</td><td class="btnline">{act}</td></tr>"""
             rejudge_card = ""
             if P["submit"]:
@@ -3390,7 +3549,15 @@ document.getElementById('submitBtn').onclick=function(){
 {prob_rows or '<tr><td colspan="5">暂无题目</td></tr>'}</table>{prob_pager}</div>""" if P["problem"] else "")
             ct_card = (f"""<div class="card"><h2>比赛管理</h2><table><tr><th>ID</th><th>名称</th><th>举办者</th><th>域</th><th>操作</th></tr>
 {ct_rows or '<tr><td colspan="5">暂无比赛</td></tr>'}</table>{ct_pager}</div>""" if P["contest"] else "")
-            user_card = (f"""<div class="card"><h2>用户管理</h2><table><tr><th>UID</th><th>用户名</th><th>昵称</th><th>状态</th><th>信用分</th><th>注册时间</th><th>操作</th></tr>
+            user_card = (f"""<div class="card"><h2>用户管理</h2>
+<form id="bulkUsers" method="post" action="/admin/bulk_user" class="row" style="align-items:end;margin-bottom:10px"
+  onsubmit="return confirm('对勾选的用户执行批量操作？「彻底删除」不可恢复。')">
+<div><label>批量操作</label><select name="action">
+<option value="ban">批量封禁</option><option value="unban">批量解封</option>
+{'<option value="delete">彻底删除（含全部内容）</option>' if is_super else ''}</select></div>
+<div style="flex:0 0 auto"><button class="btn red" type="submit">执行</button></div>
+</form>
+<table><tr><th></th><th>UID</th><th>用户名</th><th>昵称</th><th>状态</th><th>信用分</th><th>注册时间</th><th>操作</th></tr>
 {user_rows}</table>{user_pager}</div>""" if P["user"] else "")
             discuss_card = ""
             if P["discuss"]:
@@ -3400,12 +3567,18 @@ document.getElementById('submitBtn').onclick=function(){
                               "ORDER BY d.id DESC").fetchall(), key="dpage")
                 for d in d_list:
                     label = ("题目 #%d" % d["problem_id"]) if d["board"] == "problem" else ("公告" if d["board"] == "notice" else "学术")
-                    drows += f"""<tr><td>{d['id']}</td><td>{label}</td><td><a href="/discuss/{d['id']}">{esc(d['title'])}</a></td>
+                    drows += f"""<tr><td><input type="checkbox" form="bulkDisc" name="ids" value="{d['id']}"></td>
+<td>{d['id']}</td><td>{label}</td><td><a href="/discuss/{d['id']}">{esc(d['title'])}</a></td>
 <td class="meta">{esc(d['username'] or d['uid'])}</td><td>
 <form class="inline" method="post" action="/discuss/{d['id']}/delete" onsubmit="return confirm('删除该讨论？')">
 <button class="btn red sm" type="submit">删除</button></form></td></tr>"""
-                discuss_card = f"""<div class="card"><h2>讨论管理</h2><table><tr><th>ID</th><th>版块</th><th>标题</th><th>作者</th><th>操作</th></tr>
-{drows or '<tr><td colspan="5">暂无讨论</td></tr>'}</table>{d_pager}</div>"""
+                discuss_card = f"""<div class="card"><h2>讨论管理</h2>
+<form id="bulkDisc" method="post" action="/admin/bulk_delete" class="row" style="align-items:end;margin-bottom:10px"
+  onsubmit="return confirm('删除勾选的讨论（含全部回复）？不可恢复。')">
+<input type="hidden" name="kind" value="discussion"><input type="hidden" name="back" value="/manage">
+<div style="flex:0 0 auto"><button class="btn red" type="submit">批量删除勾选的讨论</button></div></form>
+<table><tr><th></th><th>ID</th><th>版块</th><th>标题</th><th>作者</th><th>操作</th></tr>
+{drows or '<tr><td colspan="6">暂无讨论</td></tr>'}</table>{d_pager}</div>"""
 
             ticket_card = ""
             if P["ticket"]:
@@ -3417,15 +3590,24 @@ document.getElementById('submitBtn').onclick=function(){
                     st = t["status"] or "open"
                     rel = (f' <span class="meta">题目 #{t["problem_id"]}</span>' if t["problem_id"]
                            else (f' <span class="meta">比赛 #{t["contest_id"]}</span>' if t["contest_id"] else ""))
-                    trows += f"""<tr><td>{t['id']}</td><td>{esc(label)}</td>
+                    trows += f"""<tr><td><input type="checkbox" form="bulkTick" name="ids" value="{t['id']}"></td>
+<td>{t['id']}</td><td>{esc(label)}</td>
 <td><a href="/ticket/{t['id']}">{esc(t['title'])}</a>{rel}</td>
 <td class="meta">{esc(t['username'])}</td>
 <td><span class="tstat {core.ticket_status_badge(st)}">{esc(core.ticket_status_label(st))}</span></td>
-<td>{t['replies']}</td></tr>"""
+<td>{t['replies']}</td>
+<td><form class="inline" method="post" action="/admin/delete_ticket"
+  onsubmit="return confirm('删除工单 #{t['id']}？工单与其全部回复都会被删除。')">
+<input type="hidden" name="tid" value="{t['id']}"><input type="hidden" name="back" value="/manage">
+<button class="btn red sm" type="submit">删除</button></form></td></tr>"""
                 ticket_card = f"""<div class="card"><h2>工单管理（含用户管理）</h2>
-<p class="meta">处理全部工单、修改工单状态；拥有此权限同时可封禁/解封、禁言/解除禁言。</p><table>
-<tr><th>ID</th><th>类型</th><th>标题</th><th>发起人</th><th>状态</th><th>回复</th></tr>
-{trows or '<tr><td colspan="6">暂无工单</td></tr>'}</table>{t_pager}</div>"""
+<p class="meta">处理全部工单、修改工单状态；拥有此权限同时可封禁/解封、禁言/解除禁言；也可以直接删除无意义工单。</p>
+<form id="bulkTick" method="post" action="/admin/bulk_delete" class="row" style="align-items:end;margin-bottom:10px"
+  onsubmit="return confirm('删除勾选的工单（含回复）？不可恢复。')">
+<input type="hidden" name="kind" value="ticket"><input type="hidden" name="back" value="/manage">
+<div style="flex:0 0 auto"><button class="btn red" type="submit">批量删除勾选的工单</button></div></form>
+<table><tr><th></th><th>ID</th><th>类型</th><th>标题</th><th>发起人</th><th>状态</th><th>回复</th><th>操作</th></tr>
+{trows or '<tr><td colspan="8">暂无工单</td></tr>'}</table>{t_pager}</div>"""
 
             solution_card = ""
             if P["solution"]:
@@ -3584,8 +3766,40 @@ document.getElementById('submitBtn').onclick=function(){
                             f'<button class="btn sm" type="submit">测量容器启动开销</button></form>'
                             f'{an_html}</div>')
 
+            ip_card = ""
+            if is_super:
+                bans = core.list_ip_bans()
+                ban_rows = "".join(
+                    f'<tr><td><code>{esc(b["ip"])}</code></td><td class="meta">{esc(b["reason"])}</td>'
+                    f'<td class="meta">{esc(b["created_at"])}</td>'
+                    f'<td><form class="inline" method="post" action="/admin/ip_unban">'
+                    f'<input type="hidden" name="ip" value="{esc(b["ip"])}">'
+                    f'<button class="btn sm" type="submit">解封</button></form></td></tr>' for b in bans)
+                ip_rows = ""
+                for r_ in core.users_with_ip()[:100]:
+                    ip_rows += (f'<tr><td><code>{esc(r_["last_ip"])}</code></td><td>{r_["n"]}</td>'
+                                f'<td class="meta">{esc(r_["names"] or "")}</td>'
+                                f'<td class="meta">{esc(r_["last_at"] or "")}</td>'
+                                f'<td><form class="inline" method="post" action="/admin/ip_ban">'
+                                f'<input type="hidden" name="ip" value="{esc(r_["last_ip"])}">'
+                                f'<input name="reason" placeholder="原因" style="width:110px;display:inline-block;padding:4px 6px">'
+                                f'<button class="btn red sm" type="submit">封禁此 IP</button></form></td></tr>')
+                ip_card = f"""<div class="card"><h2>登录 IP / IP 封禁（仅超级管理员）</h2>
+<p class="meta">显示每个用户最后一次登录的 IP，并按 IP 聚合账号（方便发现同 IP 小号）。被封禁的 IP 将无法访问本站（含登录、注册与提交）。
+IP 来自 Cloudflare 隧道 → nginx 还原的真实地址；用户重新登录后才会刷新记录。</p>
+<form method="post" action="/admin/ip_ban" class="row" style="align-items:end;margin-bottom:12px">
+<div><label>手动封禁 IP</label><input name="ip" placeholder="如 1.2.3.4" required></div>
+<div><label>原因</label><input name="reason" placeholder="可选"></div>
+<div style="flex:0 0 auto"><button class="btn red" type="submit">封禁</button></div></form>
+<h3>最近登录 IP</h3>
+<table><tr><th>IP</th><th>账号数</th><th>账号</th><th>最近登录</th><th>操作</th></tr>
+{ip_rows or '<tr><td colspan="5">暂无记录（用户重新登录后才会记录）</td></tr>'}</table>
+<h3>已封禁 IP</h3>
+<table><tr><th>IP</th><th>原因</th><th>时间</th><th>操作</th></tr>
+{ban_rows or '<tr><td colspan="4">暂无</td></tr>'}</table></div>"""
+
             body = f"""<h1>管理面板</h1>{flash}{job_html}{perm_card}
-{rejudge_card}{judge_card}{prob_card}{ct_card}{rating_card}{discuss_card}{solution_card}{ticket_card}{user_card}{punish_card}{sandbox_card}
+{rejudge_card}{judge_card}{prob_card}{ct_card}{rating_card}{discuss_card}{solution_card}{ticket_card}{user_card}{ip_card}{punish_card}{sandbox_card}
 <div class="warnbox">删除题目会连带删除该题的所有提交记录与文件，且不可恢复；建议先拍快照。封禁（含注销）只打标记并清除该用户会话，<b>不删除任何信息</b>；非管理员看到的署名统一为「封禁用户」，UID 永久保留不复用，可随时解封恢复。
 <b>禁言</b>只是禁止其发布讨论与普通工单（仍可提交权限变更工单申请解除，且同时只能有一个处理中的工单），不影响浏览、提交与评测。
 <b>处罚</b>用于标记作弊者：用户名全站显示为棕名、扣除信用分（0~100）、咕值中的基础信用项归零，并记录与通知本人；可多次处罚叠加扣分，也可撤销（解除棕名、信用分恢复满分，历史记录保留）。超级管理员与管理员账号不可被处罚。拥有任一管理权限的用户全站署名显示为<span class="name-admin">紫名</span>。</div>"""
@@ -3871,6 +4085,11 @@ setInterval(function(){
                     rec = _UPLOADS.get(token)
                     if not rec or rec["uid"] != user["uid"]:
                         return self._json({"ok": False, "msg": "上传凭证无效或已过期"})
+                    if rec["chunks"] > 0 and idx == rec["chunks"] - 1:
+                        # 浏览器重试：这一片其实已经收过了（上一次响应在路上丢了），
+                        # 直接回成功，避免"分片顺序错误"卡死。
+                        return self._json({"ok": True, "got": rec["got"],
+                                           "chunks": rec["chunks"], "dup": True})
                     if idx != rec["chunks"]:
                         return self._json({"ok": False,
                                            "msg": f"分片顺序错误（期望 {rec['chunks']}，收到 {idx}）"})
@@ -3880,6 +4099,10 @@ setInterval(function(){
                     with open(rec["path"], "ab") as f:
                         f.write(body)
                 except OSError as e:
+                    try:
+                        os.truncate(rec["path"], rec["got"])   # 回滚半截写入
+                    except OSError:
+                        pass
                     return self._json({"ok": False, "msg": f"写入失败：{e}"})
                 with _UPLOAD_LOCK:
                     rec["got"] += len(body)
@@ -4240,6 +4463,7 @@ setInterval(function(){
             u = core.check_login(p.get("username", ""), p.get("password", ""))
             if not u:
                 return self.send(200, page("登录", "<div class='err'>用户名或密码错误</div><div class='card'><a href='/login'>返回登录</a></div>", None))
+            core.record_login(u["uid"], self.client_ip(), self.headers.get("User-Agent", ""))
             token = core.create_session(u["uid"])
             return self.send(303, "", headers=[("Location", "/"), ("Set-Cookie", f"oj_token={token}; Path=/; HttpOnly")])
 
@@ -4248,6 +4472,7 @@ setInterval(function(){
             uid, err = core.register_user(p.get("username", "").strip(), p.get("password", ""), p.get("nickname", "").strip())
             if not uid:
                 return self.send(200, page("注册", f"<div class='err'>{esc(err)}</div><div class='card'><a href='/register'>返回注册</a></div>", None))
+            core.record_login(uid, self.client_ip(), self.headers.get("User-Agent", ""))
             token = core.create_session(uid)
             return self.send(303, "", headers=[("Location", "/"), ("Set-Cookie", f"oj_token={token}; Path=/; HttpOnly")])
 
@@ -4398,7 +4623,8 @@ setInterval(function(){
             meta = {"title": p.get("title", "").strip(), "difficulty": core.normalize_difficulty(p.get("difficulty", "入门")),
                     "tags": tags_str}
             st = {"description": p.get("description", ""), "input_desc": p.get("input_desc", ""),
-                  "output_desc": p.get("output_desc", ""), "data_range": p.get("data_range", "")}
+                  "output_desc": p.get("output_desc", ""), "data_range": p.get("data_range", ""),
+                  "background": p.get("background", "")}
             cfg = {"time_limit": int(p.get("time_limit", 1000) or 1000),
                    "memory_limit": int(float(p.get("memory_limit", 256) or 256) * core.MB)}
             # 多组样例：整份替换（空行忽略），正式测试点一个不动（只按文件名平移序号）
@@ -4591,7 +4817,7 @@ setInterval(function(){
                     "tags": tags_str, "owner_uid": user["uid"]}
             statement = {"description": p.get("description", ""), "input_desc": p.get("input_desc", ""),
                          "output_desc": p.get("output_desc", ""), "data_range": p.get("data_range", ""),
-                         "hint": p.get("hint", "")}
+                         "background": p.get("background", ""), "hint": p.get("hint", "")}
             config = {"time_limit": tl, "memory_limit": ml, "scoring": scoring}
             core.set_problem_allow_solution(pid, "allow_solution" in p)
             core.write_problem_files(pid, meta, statement, config, samples)
@@ -4630,7 +4856,9 @@ setInterval(function(){
                        "/admin/rejudge_contest", "/admin/rejudge_all", "/admin/set_domain",
                        "/admin/set_perms", "/admin/mute_user", "/admin/unmute_user",
                        "/admin/punish_user", "/admin/unpunish_user", "/admin/sandbox_test",
-                       "/admin/sandbox_bench", "/admin/judge_pause", "/admin/judge_stop")
+                       "/admin/sandbox_bench", "/admin/judge_pause", "/admin/judge_stop",
+                       "/admin/bulk_user", "/admin/bulk_delete", "/admin/delete_ticket",
+                       "/admin/ip_ban", "/admin/ip_unban")
         if path in ADMIN_POSTS:
             if self.need_login(user):
                 return
@@ -4643,8 +4871,11 @@ setInterval(function(){
                      "/admin/rejudge_one": "submit", "/admin/rejudge_problem": "submit",
                      "/admin/rejudge_contest": "submit", "/admin/rejudge_all": "submit",
                      "/admin/set_perms": "SUPER", "/admin/sandbox_test": "SUPER",
-                     "/admin/sandbox_bench": "SUPER",
-                     "/admin/judge_pause": "submit", "/admin/judge_stop": "submit"}
+                     "/admin/sandbox_bench": "SUPER", "/admin/ip_ban": "SUPER",
+                     "/admin/ip_unban": "SUPER",
+                     "/admin/judge_pause": "submit", "/admin/judge_stop": "submit",
+                     "/admin/bulk_user": None, "/admin/bulk_delete": None,
+                     "/admin/delete_ticket": "ticket"}
             need = _NEED.get(path)
             if need == "SUPER":
                 if user["uid"] != 1:
@@ -4753,6 +4984,89 @@ setInterval(function(){
                 ok, msg = core.unban_user(int(p.get("uid", 0)))
                 return self.send(303, "", headers=[("Location", "/manage?msg=" +
                                                    urllib.parse.quote(msg or "已解封该用户"))])
+
+            if path == "/admin/bulk_user":
+                ids = [x.strip() for x in self._multi.get("uids", []) if x.strip().isdigit()]
+                action = p.get("action", "ban")
+                if not ids:
+                    return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                                                       urllib.parse.quote("没有选中任何用户"))])
+                if action == "delete":
+                    if user["uid"] != 1:
+                        return self.send(403, page("403", "<div class='card'><h1>无权限</h1>"
+                                                   "<p>彻底删除用户仅超级管理员可用</p></div>", user))
+                    okn, fail = 0, []
+                    for one in ids:
+                        good, msg = core.purge_user(int(one))
+                        if good:
+                            okn += 1
+                        else:
+                            fail.append(msg)
+                    msg = f"已彻底删除 {okn} 个用户及其全部内容"
+                    if fail:
+                        msg += "；跳过：" + "；".join(fail[:3])
+                elif action == "unban":
+                    okn = 0
+                    for one in ids:
+                        good, _ = core.unban_user(int(one))
+                        okn += 1 if good else 0
+                    msg = f"已解封 {okn} 个用户"
+                else:
+                    if not core.has_perm(user, "user"):
+                        return self.send(403, page("403", "<div class='card'><h1>无权限</h1></div>", user))
+                    okn, fail = core.bulk_ban([int(x) for x in ids], by_uid=user["uid"])
+                    msg = f"已封禁 {okn} 个用户"
+                    if fail:
+                        msg += "；跳过：" + "；".join(fail[:3])
+                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                                                   urllib.parse.quote(msg))])
+
+            if path == "/admin/bulk_delete":
+                kind = p.get("kind", "")
+                ids = [x.strip() for x in self._multi.get("ids", []) if x.strip().isdigit()]
+                need = {"discussion": "discuss", "ticket": "ticket", "article": "solution",
+                        "submission": "submit"}.get(kind)
+                if not need:
+                    return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                                                       urllib.parse.quote("不支持的类型"))])
+                if not core.has_perm(user, need):
+                    return self.send(403, page("403", "<div class='card'><h1>无权限</h1></div>", user))
+                if not ids:
+                    return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                                                       urllib.parse.quote("没有选中任何条目"))])
+                okn, fail = core.bulk_delete(kind, [int(x) for x in ids],
+                                             actor_uid=user["uid"], actor_name=user["username"])
+                label = {"discussion": "讨论", "ticket": "工单", "article": "专栏",
+                         "submission": "提交"}[kind]
+                msg = f"已删除 {okn} 条{label}"
+                if fail:
+                    msg += "；失败 " + str(len(fail)) + " 条"
+                back = p.get("back", "") or "/manage"
+                if not back.startswith("/"):
+                    back = "/manage"
+                sep = "&" if "?" in back else "?"
+                return self.send(303, "", headers=[("Location", back + sep + "msg=" +
+                                                   urllib.parse.quote(msg))])
+
+            if path == "/admin/delete_ticket":
+                ok, msg = core.delete_ticket(int(p.get("tid", 0)), actor_name=user["username"])
+                back = p.get("back", "") or "/tickets"
+                if not back.startswith("/"):
+                    back = "/tickets"
+                sep = "&" if "?" in back else "?"
+                return self.send(303, "", headers=[("Location", back + sep + "msg=" +
+                                                   urllib.parse.quote(msg or "已删除工单"))])
+
+            if path == "/admin/ip_ban":
+                ip, reason = p.get("ip", "").strip(), p.get("reason", "").strip()
+                ok, msg = core.ban_ip(ip, reason, by_uid=user["uid"])
+                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                                                   urllib.parse.quote(msg))])
+
+            if path == "/admin/ip_unban":
+                ok, msg = core.unban_ip(p.get("ip", "").strip())
+                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                                                   urllib.parse.quote(msg))])
 
             if path == "/admin/mute_user":
                 try:
@@ -4863,7 +5177,7 @@ setInterval(function(){
             conn.close()
             if not ct:
                 return self.send(404, page("404", "<div class='card'>比赛不存在</div>", user))
-            if not core.can_see(user, ct["domain"]):
+            if not core.can_see_row(user, ct, "contest"):
                 return self.hidden_404(user, "比赛")
             is_admin = core.has_perm(user, "contest")
             if not is_admin and user["uid"] != ct["owner_uid"]:
@@ -4878,7 +5192,7 @@ setInterval(function(){
                 pp = conn.execute("SELECT id,domain FROM problems WHERE id=?", (pid,)).fetchone()
                 conn.close()
                 chosen = [x.strip() for x in ct["problem_ids"].split(",") if x.strip()]
-                if not pp or not core.can_see(user, pp["domain"]):
+                if not pp or not core.can_see_row(user, pp, "problem"):
                     err = "题目不存在或不可见"
                 elif str(pid) in chosen:
                     err = "该题目已在赛题列表中"
@@ -4908,7 +5222,7 @@ setInterval(function(){
             conn.close()
             if not ct:
                 return self.send(404, page("404", "<div class='card'>比赛不存在</div>", user))
-            if not core.can_see(user, ct["domain"]):
+            if not core.can_see_row(user, ct, "contest"):
                 return self.hidden_404(user, "比赛")
             is_admin = core.has_perm(user, "contest")
             if not is_admin and user["uid"] != ct["owner_uid"]:
@@ -4939,7 +5253,7 @@ setInterval(function(){
             conn.close()
             if not ct:
                 return self.send(404, page("404", "<div class='card'>比赛不存在</div>", user))
-            if not core.can_see(user, ct["domain"]):
+            if not core.can_see_row(user, ct, "contest"):
                 return self.hidden_404(user, "比赛")
             if not core.has_perm(user, "contest") and user["uid"] != ct["owner_uid"]:
                 return self.send(403, page("403", "<div class='card'><h1>无权限</h1></div>", user))
@@ -4953,7 +5267,7 @@ setInterval(function(){
                 return
             conn = core.db()
             ct = conn.execute("SELECT * FROM contests WHERE id=?", (cid,)).fetchone()
-            if not ct or not core.can_see(user, ct["domain"]):
+            if not ct or not core.can_see_row(user, ct, "contest"):
                 conn.close()
                 return self.hidden_404(user, "比赛")
             act = self.params().get("action", "start")
@@ -4998,7 +5312,7 @@ setInterval(function(){
             conn.close()
             if not ct:
                 return self.send(404, page("404", "<div class='card'>比赛不存在</div>", user))
-            if not core.can_see(user, ct["domain"]):
+            if not core.can_see_row(user, ct, "contest"):
                 return self.hidden_404(user, "比赛")
             p = self.params()
             core.set_hack_open(cid, str(p.get("value", "0")) == "1")
@@ -5014,7 +5328,7 @@ setInterval(function(){
             if not ct:
                 conn.close()
                 return self.send(404, page("404", "<div class='card'>比赛不存在</div>", user))
-            if not core.can_see(user, ct["domain"]):
+            if not core.can_see_row(user, ct, "contest"):
                 conn.close()
                 return self.hidden_404(user, "比赛")
             p = self.params()
