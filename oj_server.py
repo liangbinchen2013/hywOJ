@@ -646,6 +646,10 @@ tr:hover td{background:rgba(47,109,181,.045)}
 .btn.blue{background:var(--ui-primary)} .btn.blue:hover{background:var(--ui-primary-hover)}
 .btn.grey{background:#e6edf6; color:#475569; box-shadow:none}
 .btn.grey:hover{background:#d8e3f0; color:#334155}
+/* a:hover 的特异性高于 .btn，会让链接式按钮悬停时文字变成蓝色、在蓝底上看不见 */
+a.btn, a.btn:hover{color:#fff}
+a.btn.grey, a.btn.grey:hover{color:#475569}
+a.btn.grey:hover{color:#334155}
 .btn.sm,.inline button,.inline .btn{border-radius:4px; box-shadow:none; padding:4px 10px}
 input,select,textarea{border:1px solid rgba(47,109,181,.18); border-radius:var(--ui-radius);
   background:#fff; padding:9px 11px; transition:border-color .12s ease, box-shadow .12s ease}
