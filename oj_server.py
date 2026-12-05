@@ -3041,11 +3041,19 @@ document.getElementById('runBtn').onclick=function(){
     document.getElementById('runOutput').textContent=j.output||('错误: '+(j.error||''));
   });
 };
-document.getElementById('submitBtn').onclick=function(){
-  var data=new URLSearchParams({code:getCode(),lang:document.getElementById('lang').value,
-    problem_id:document.getElementById('pid').value,
-    contest_id:document.getElementById('contestId').value});
-  fetch('/submit',{method:'POST',body:data}).then(r=>{location.href=r.url||'/submissions';});
+document.getElementById('submitBtn').onclick=function(btn){
+  /* 用真实表单提交：成功后浏览器会跟随服务器 303 跳到 /result/<sid>（对应提交记录），
+     失败（提交过快/无数据/评测暂停）也会直接显示原因，不会静默留在 IDE。 */
+  var f=document.createElement('form');
+  f.method='post'; f.action='/submit';
+  function hid(n,v){ var i=document.createElement('input'); i.type='hidden'; i.name=n; i.value=v; f.appendChild(i); }
+  var lang=document.getElementById('lang').value;
+  hid('code',getCode()); hid('lang',lang); hid('language',lang);
+  hid('problem_id',document.getElementById('pid').value);
+  hid('contest_id',document.getElementById('contestId').value);
+  document.body.appendChild(f);
+  this.disabled=true; this.textContent='提交中…';
+  f.submit();
 };
 </script>""")
             conn.close()
