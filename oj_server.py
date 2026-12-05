@@ -351,6 +351,10 @@ pre.code-view{max-height:600px;overflow:auto;white-space:pre}
 .ide-left .md-body{margin-bottom:6px}
 .math-inline{color:inherit}
 .math-block{background:none;border:0;padding:0;margin:14px 0;text-align:center}
+.desc img,.md-body img{max-width:100%;height:auto;border-radius:6px;margin:8px 0;
+  box-shadow:0 2px 12px rgba(16,35,63,.10)}
+.md-img-blocked{display:inline-block;color:#94a3b8;font-size:12px;background:rgba(47,109,181,.06);
+  border-radius:4px;padding:2px 8px}
 .desc p{margin:8px 0}
 .desc ul,.md-body ul{padding-left:24px;margin:6px 0 6px 2px;list-style:disc}
 .desc ol,.md-body ol{padding-left:24px;margin:6px 0 6px 2px}

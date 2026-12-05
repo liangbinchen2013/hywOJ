@@ -1340,6 +1340,39 @@ def _link_html(text, url):
             % (_safe_url(url), text))
 
 
+# Markdown 内联图片：允许 http/https/相对路径，以及栅格图的 base64 data URI。
+# 不允许 svg+xml（可内嵌脚本）、javascript/data 非图片等 XSS 载体；单张上限按 data URI 字符数算。
+MAX_MD_IMAGE_CHARS = 2_000_000
+_MD_IMG_DATA_RE = re.compile(
+    r"^data:image/(?:png|jpe?g|gif|webp);base64,([A-Za-z0-9+/=]+)$", re.I)
+
+
+def _safe_img_url(u):
+    """给 Markdown 图片用的 URL 白名单；不安全就返回空串。"""
+    u = (u or "").strip()
+    probe = re.sub(r"[\s\x00-\x1f]", "", u).lower()
+    if probe.startswith(("javascript:", "vbscript:", "file:")):
+        return ""
+    if probe.startswith("data:"):
+        m = _MD_IMG_DATA_RE.match(re.sub(r"\s", "", u))
+        if not m or len(m.group(1)) > MAX_MD_IMAGE_CHARS:
+            return ""
+        return u
+    safe = _safe_url(u)
+    return "" if safe == "#" and u != "#" else safe
+
+
+def _img_html(alt, url):
+    u = (url or "").strip()
+    if u.lower().startswith("data:image/") and len(u) > MAX_MD_IMAGE_CHARS:
+        return '<span class="md-img-blocked">[图片过大，已省略]</span>'
+    src = _safe_img_url(u)
+    if not src:
+        return '<span class="md-img-blocked">[图片已屏蔽]</span>'
+    return ('<img class="md-img" src="%s" alt="%s" loading="lazy">'
+            % (src, alt))
+
+
 def _inline_md(s):
     """行内格式：先整体 HTML 转义（公式也不例外），再做 Markdown 替换。
 
@@ -1365,6 +1398,9 @@ def _inline_md(s):
     p = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", p)
     p = re.sub(r"~~(.+?)~~", r"<del>\1</del>", p)
     p = re.sub(r"(?<![\w*])\*([^*\n]+?)\*(?![\w*])", r"<em>\1</em>", p)
+    # 图片必须在链接之前处理：![alt](url) 否则会被拆成「!」+ 普通链接
+    p = re.sub(r"!\[([^\]\n]*)\]\(([^)\s]+)\)",
+               lambda m: _stash(_img_html(m.group(1), m.group(2))), p)
     p = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)",
                lambda m: _link_html(m.group(1), m.group(2)), p)
     # 4) 还原占位符
