@@ -557,6 +557,27 @@ def validate_password(password):
     return password, ""
 
 
+# 管理员改名可以写中文（例如把违规账号改成「违规用户名XXX（UID 12）」），
+# 但用户名会进用户目录名，所以仍然挡住会破坏路径/文件名的字符。
+ADMIN_USERNAME_BAD = re.compile(r'[\x00-\x1f/\\:*?"<>|]')
+ADMIN_USERNAME_RULE = ('用户名 2~32 个字符，可以用中文；不能包含 / \\ : * ? " < > | '
+                       '或控制字符，也不能以点结尾')
+
+
+def validate_admin_username(name):
+    """管理员改名专用：允许中文/全角符号等任意字符，只挡住会破坏路径或文件名的字符。"""
+    name = (name or "").strip()
+    if len(name) < 2:
+        return None, "用户名至少 2 个字符"
+    if len(name) > 32:
+        return None, "用户名不能超过 32 个字符"
+    if ADMIN_USERNAME_BAD.search(name):
+        return None, ADMIN_USERNAME_RULE
+    if name in (".", "..") or name.endswith("."):
+        return None, "用户名不能以点结尾"
+    return name, ""
+
+
 def register_user(username, password, nickname=""):
     username, err = validate_username(username)
     if err:
@@ -2802,14 +2823,16 @@ def bulk_ban(uids, by_uid=None):
     return ok, fail
 
 
-def admin_rename_user(uid, new_username):
+def admin_rename_user(uid, new_username, loose=True):
     """管理员改名：改 users.username、所有反规范化列，并把用户目录一起改名。
 
     用户目录名是 `<uid>_<username>`，里面有提交代码，所以必须和数据库同步改；
     先改目录（失败就什么都不动），再改库（失败把目录改回去）。
+    loose=True（默认）时允许中文等任意字符（仅挡住路径/文件名危险字符）。
     """
     uid = int(uid or 0)
-    new_username, err = validate_username(new_username)
+    new_username, err = (validate_admin_username(new_username) if loose
+                         else validate_username(new_username))
     if err:
         return False, err
     conn = db()
@@ -2870,6 +2893,15 @@ def admin_rename_user(uid, new_username):
                 pass
         return False, f"改名失败：{e}"
     conn.close()
+    # 用户目录里的 info.json 也顺手更新一下用户名
+    try:
+        info = new_dir / "info.json"
+        if info.exists():
+            meta = json.loads(info.read_text(encoding="utf-8"))
+            meta["username"] = new_username
+            info.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
     invalidate_banned_cache()
     return True, f"已把 {old} 改名为 {new_username}"
 

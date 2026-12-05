@@ -3671,7 +3671,7 @@ document.getElementById('submitBtn').onclick=function(){
                              f'<input type="hidden" name="uid" value="{u["uid"]}">'
                              f'<input type="hidden" name="username" value="">'
                              f'<button class="btn grey sm" type="submit" '
-                             f'onclick="var v=prompt(\'把 UID {u["uid"]} 改名为（2~24 位，字母/数字/下划线/短横线/点）：\','
+                             f'onclick="var v=prompt(\'把 UID {u["uid"]} 改名为（2~32 个字符，可用中文；不能含 / : * ? < > |）：\','
                              f'\'{esc(u["username"])}\'); if(v===null){{return false;}} '
                              f'this.form.username.value=v.trim(); '
                              f'return confirm(\'确认改名为 \'+v.trim()+\'？改后需用新用户名登录。\');">改名</button></form>')
