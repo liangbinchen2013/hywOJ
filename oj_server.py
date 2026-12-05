@@ -3662,10 +3662,21 @@ document.getElementById('submitBtn').onclick=function(){
                 quota = f"已创建 {n}/50 道题目"
                 can_admin = core.has_perm(user, "problem")
                 dom_field = self.domain_select("public") if can_admin else ""
+                provider_field = ""
+                if can_admin:
+                    provider_opts = "".join(
+                        f'<option value="{esc(r["username"])}">{esc(r["username"])}</option>'
+                        for r in c.execute("SELECT username FROM users ORDER BY uid"))
+                    provider_field = (f'<label>题目提供者（仅管理员可指定，留空则为你自己）</label>'
+                                      f'<input name="provider" list="providerList" '
+                                      f'placeholder="用户名或 UID，例如 CCF_NOI">'
+                                      f'<datalist id="providerList">{provider_opts}</datalist>'
+                                      f'<p class="meta" style="margin-top:4px">以指定用户的名义建题，不需要登录该账号；'
+                                      f'题目会出现在该用户的「出题人」名下。</p>')
                 body = f"""<h1>创建题目</h1><div class="quota">{quota}{' · 管理权限无限制' if can_admin else ''}</div>
 <div class="card"><form method="post" action="/create_problem" enctype="multipart/form-data" data-big-upload>
 <label>题目标题</label><input name="title" required>
-{dom_field}
+{provider_field}{dom_field}
 <div class="row"><div><label>难度</label><select name="difficulty">{"".join(f"<option>{d}</option>" for d in core.DIFFICULTIES)}</select></div>
 <div><label>时间限制(ms)</label><input name="time_limit" type="number" value="1000"></div>
 <div><label>空间限制(MiB)</label><input name="memory_limit" type="number" value="256"></div></div>
@@ -5225,10 +5236,25 @@ setInterval(function(){
                     return self.send(400, page("错误", "<div class='err'>空间限制不得超过 1GiB</div>", user))
             conn = core.db()
             c = conn.cursor()
-            dom = core.normalize_domain(p.get("domain", "public")) if core.has_perm(user, "problem") else "public"
+            is_admin = core.has_perm(user, "problem")
+            owner_uid = user["uid"]
+            if is_admin:
+                raw_provider = (p.get("provider", "") or "").strip()
+                if raw_provider:
+                    if raw_provider.isdigit():
+                        prow = c.execute("SELECT uid FROM users WHERE uid=?", (int(raw_provider),)).fetchone()
+                    else:
+                        prow = c.execute("SELECT uid FROM users WHERE username=?", (raw_provider,)).fetchone()
+                    if not prow:
+                        conn.close()
+                        return self.send(400, page("错误",
+                            f"<div class='err'>题目提供者不存在：{esc(raw_provider)}</div>"
+                            "<div class='card'><a href='/create_problem'>返回重试</a></div>", user))
+                    owner_uid = prow["uid"]
+            dom = core.normalize_domain(p.get("domain", "public")) if is_admin else "public"
             cur = c.execute("""INSERT INTO problems (owner_uid,title,description,difficulty,tags,time_limit,memory_limit,scoring,domain)
                 VALUES (?,?,?,?,?,?,?,?,?)""",
-                (user["uid"], title, p.get("description", ""), core.normalize_difficulty(p.get("difficulty", "入门")),
+                (owner_uid, title, p.get("description", ""), core.normalize_difficulty(p.get("difficulty", "入门")),
                  tags_str, tl, ml, scoring, dom))
             pid = cur.lastrowid
             conn.commit()
@@ -5243,7 +5269,7 @@ setInterval(function(){
                 if si.strip() or so.strip():
                     samples.append((si, so, tl, ml, 0, 1))
             meta = {"id": pid, "title": title, "difficulty": core.normalize_difficulty(p.get("difficulty", "入门")),
-                    "tags": tags_str, "owner_uid": user["uid"]}
+                    "tags": tags_str, "owner_uid": owner_uid}
             statement = {"description": p.get("description", ""), "input_desc": p.get("input_desc", ""),
                          "output_desc": p.get("output_desc", ""), "data_range": p.get("data_range", ""),
                          "background": p.get("background", ""), "hint": p.get("hint", "")}
