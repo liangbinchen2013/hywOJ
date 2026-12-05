@@ -1675,6 +1675,16 @@ def code_block_html(lang, raw):
             f'<textarea class="cqq-raw" hidden>{_esc(raw)}</textarea></div>')
 
 
+def text_excerpt(text, limit=20):
+    """卡片摘要：去掉 Markdown 标记（尤其是图片/链接），压成一行短文本。"""
+    s = _norm_text(text or "")
+    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", "[图]", s)          # 图片不要露出 base64
+    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)           # 链接只留文字
+    s = re.sub(r"[`*_~>#]", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:limit] + ("…" if len(s) > limit else "")
+
+
 def md_render(text):
     """洛谷风格 Markdown 渲染
     支持：#标题、$$跨行块公式、::::info[标题]{open}折叠框、::cute-table、

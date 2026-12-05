@@ -2280,7 +2280,7 @@ ticketKind(document.getElementById('kindSel').value);
                        if l["domain"] == "hidden" and core.has_perm(user, "problem") else "")
                 cards += f"""<div class="list-card"><h2><a href="/list/{l['id']}">{esc(l['title'])}</a>{dom}</h2>
 <p class="meta">{esc(l['owner_name'])} · {total} 道题 · 更新于 {esc(l['updated_at'])}</p>
-<div class="desc">{core.md_render((l['description'] or '')[:200])}</div>{prog}</div>"""
+<div class="desc">{esc(core.text_excerpt(l['description'], 20))}</div>{prog}</div>"""
             mine = (f'<a class="tab" href="/lists?scope={user["uid"]}">我的题单</a>' if user else "")
             if user:
                 mine += '<a class="tab" href="/list/new">+ 新建题单</a>'
