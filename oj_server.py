@@ -440,6 +440,8 @@ a.pg:hover{border-color:#2f6db5;color:#2f6db5}
 .info-list dd{text-align:right;font-weight:600;color:#10233f}
 .side-links{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .side-links a{font-size:13px;color:#2f6db5}
+.side-links a.btn{color:#fff;font-size:13px;padding:7px 14px}
+.side-links a.btn.grey{color:#fff}
 @media(max-width:920px){.detail-grid{grid-template-columns:1fr}}
 @media(max-width:800px){.ide-split{grid-template-columns:1fr}.wrap{padding:0 12px}}
 /* cqq / C 系代码块：亮色主题（GitHub Light 配色），与整站浅色风格一致 */
@@ -564,6 +566,24 @@ label.chk input{width:auto;margin:0}
   font-size:11px;border:1px solid rgba(47,109,181,.18);margin-left:6px}
 /* 题库的通过状态 / 题解通道打勾打叉 */
 .pv-cell{text-align:center;width:64px}
+/* 题单题目编排：洛谷风的可拖动列表 */
+.nowrap{white-space:nowrap}
+.arrange-list{border:1px solid #e1e6eb;border-radius:8px;background:#fff;max-height:560px;overflow:auto}
+.arrange-item{display:flex;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid #eef2f7;background:#fff}
+.arrange-item:last-child{border-bottom:0}
+.arrange-item:hover{background:#f7fbff}
+.arrange-item.dragging{opacity:.45;background:#eef4ff;border:1px dashed #9db9dc}
+.arrange-grip{cursor:grab;color:#9aa7b4;user-select:none;font-size:15px;letter-spacing:-1px}
+.arrange-idx{color:#9aa7b4;font-size:12px;min-width:18px;text-align:right}
+.arrange-title{flex:1;min-width:0;color:#1f4f8f;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.arrange-title:hover{text-decoration:underline}
+.arrange-meta{display:flex;gap:5px;align-items:center;flex-wrap:wrap;justify-content:flex-end;max-width:56%}
+.arrange-mv{background:none;border:1px solid #dbe3ec;border-radius:4px;color:#64748b;font-size:12px;cursor:pointer;padding:1px 6px;line-height:1.4}
+.arrange-mv:hover{border-color:#9db9dc;color:#1f4f8f}
+.arrange-x{background:none;border:0;color:#94a3b8;font-size:19px;line-height:1;cursor:pointer;padding:0 6px;border-radius:4px}
+.arrange-x:hover{color:#e74c3c;background:#fdecea}
+.arrange-foot{display:flex;align-items:center;gap:12px;margin-top:10px}
+.arrange-empty{padding:26px;text-align:center}
 .pv{display:inline-block;min-width:16px;font-weight:700;font-size:14px;line-height:1}
 .pv-ac{color:#1f7a45}
 .pv-wa{color:#b3253f}
@@ -2288,17 +2308,124 @@ ticketKind(document.getElementById('kindSel').value);
             if not user or not (user["uid"] == l["owner_uid"] or core.has_perm(user, "problem")):
                 conn.close()
                 return self.send(403, page("403", "<div class='card'>无权限</div>", user))
+            q = self.params()
+            tab = q.get("tab", "basic")
+            if tab not in ("basic", "arrange"):
+                tab = "basic"
+            flash = ""
+            if q.get("msg"):
+                flash = f'<div class="flash">{esc(q["msg"])}</div>'
+            if q.get("err"):
+                flash = f'<div class="err">{esc(q["err"])}</div>'
             sel_pub = "selected" if l["domain"] != "hidden" else ""
             sel_hid = "selected" if l["domain"] == "hidden" else ""
-            body = f"""<h1>编辑题单</h1><div class="card"><form method="post" action="/list/{lid}/edit">
+            tab_bar = f"""<div class="tabs">
+<a class="tab {'sel' if tab == 'basic' else ''}" href="/list/{lid}/edit?tab=basic">基本信息</a>
+<a class="tab {'sel' if tab == 'arrange' else ''}" href="/list/{lid}/edit?tab=arrange">题目编排</a>
+<a class="tab" href="/list/{lid}">返回题单</a></div>"""
+
+            if tab == "basic":
+                body = tab_bar + flash + f"""<h1>编辑题单 · 基本信息</h1>
+<div class="card"><form method="post" action="/list/{lid}/edit">
+<input type="hidden" name="tab" value="basic">
 <label>题单标题</label><input name="title" value="{esc(l['title'])}" required>
-<label>说明（支持 Markdown）</label><textarea name="description" rows="6">{esc(l['description'] or '')}</textarea>
+<label>说明（支持 Markdown）</label><textarea name="description" rows="8">{esc(l['description'] or '')}</textarea>
 <label>可见性</label><select name="domain">
-<option value="public" {sel_pub}>公开</option><option value="hidden" {sel_hid}>隐藏</option></select>
+<option value="public" {sel_pub}>公开（所有人可见）</option>
+<option value="hidden" {sel_hid}>隐藏（仅自己与管理员可见）</option></select>
 <div style="margin-top:14px"><button class="btn" type="submit">保存</button>
-<a href="/list/{lid}" class="btn grey">返回</a></div></form></div>"""
+<a href="/list/{lid}/edit?tab=arrange" class="btn grey">下一步：题目编排 →</a></div></form></div>"""
+            else:
+                items = [i for i in core.list_items(lid)
+                         if i["title"] and core.can_see_row(user, i, "problem")]
+                limited = not core.has_perm(user, "problem")
+                cap = core.MAX_LIST_ITEMS
+                rows_html, rms = "", ""
+                order = []
+                for idx, i in enumerate(items, 1):
+                    pid_i = i["problem_id"]
+                    order.append(str(pid_i))
+                    rows_html += f"""<div class="arrange-item" draggable="true" data-pid="{pid_i}">
+<span class="arrange-grip" title="拖动排序">≡</span>
+<span class="arrange-idx">{idx}</span>
+<a class="arrange-title" href="/problem/{pid_i}" target="_blank">{pid_i}. {esc(i['title'])}</a>
+<span class="arrange-meta">{self.diff_badge(i['difficulty'])}{self.tag_badges(i['tags'])}</span>
+<button type="button" class="arrange-mv" title="上移" onclick="ojArrangeMove(this,-1)">↑</button>
+<button type="button" class="arrange-mv" title="下移" onclick="ojArrangeMove(this,1)">↓</button>
+<button type="submit" class="arrange-x" form="rmf_{pid_i}" title="从题单移除"
+ onclick="return confirm('从题单移除题目 #{pid_i}？')">×</button></div>"""
+                    rms += (f'<form id="rmf_{pid_i}" method="post" action="/list/{lid}/remove_problem">'
+                            f'<input type="hidden" name="problem_id" value="{pid_i}">'
+                            f'<input type="hidden" name="tab" value="arrange"></form>')
+                order_str = ",".join(order)
+                n_now = len(items)
+                cap_txt = (f"{n_now}/{cap}" if limited else f"{n_now} 道（管理员不限）")
+                hint = (f"拖动行首的「≡」或点「↑ / ↓」调整顺序，最多 {cap} 道题"
+                        if limited else "拖动行首的「≡」或点「↑ / ↓」调整顺序")
+                body = tab_bar + flash + f"""<h1>编辑题单 · 题目编排</h1>
+<div class="card">
+<div style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;margin-bottom:12px">
+<form method="post" action="/list/{lid}/add_problem"
+ style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;flex:1;min-width:300px">
+<input type="hidden" name="tab" value="arrange">
+<div style="flex:0 0 110px"><label>题号</label><input name="problem_id" required></div>
+<div style="flex:1;min-width:160px"><label>备注（选填）</label><input name="note"></div>
+<div style="flex:0 0 auto"><button class="btn" type="submit">添加</button></div></form>
+<span class="meta">{cap_txt}</span></div>
+<form method="post" action="/list/{lid}/reorder" id="arrangeForm">
+<input type="hidden" name="order" id="orderInput" value="{order_str}" data-orig="{order_str}">
+<input type="hidden" name="tab" value="arrange">
+<div class="arrange-list" id="arrangeList">{rows_html or '<div class="arrange-empty meta">题单还是空的，先在上面添加题目。</div>'}</div>
+<div class="arrange-foot"><span class="meta">{esc(hint)}</span>
+<span class="meta" id="arrangeDirty"></span>
+<button class="btn" type="submit" style="margin-left:auto">保存顺序</button></div>
+</form>
+<div style="display:none">{rms}</div>
+</div>"""
             conn.close()
-            return self.send(200, page("编辑题单", body, user, "lists"))
+            script = """<script>
+(function(){
+  var list = document.getElementById('arrangeList');
+  if(!list){ return; }
+  var orderInput = document.getElementById('orderInput');
+  var dirtyEl = document.getElementById('arrangeDirty');
+  function rows(){ return Array.prototype.slice.call(list.querySelectorAll('.arrange-item')); }
+  function sync(mark){
+    if(!orderInput){ return; }
+    orderInput.value = rows().map(function(el){ return el.getAttribute('data-pid'); }).join(',');
+    rows().forEach(function(el, i){
+      var x = el.querySelector('.arrange-idx'); if(x){ x.textContent = i + 1; }
+    });
+    if(mark && dirtyEl){ dirtyEl.textContent = '顺序已改动，请点右侧「保存顺序」'; }
+  }
+  var dragEl = null;
+  rows().forEach(function(el){
+    el.addEventListener('dragstart', function(e){
+      dragEl = el; el.classList.add('dragging');
+      if(e.dataTransfer){ e.dataTransfer.effectAllowed = 'move'; }
+    });
+    el.addEventListener('dragend', function(){
+      el.classList.remove('dragging'); dragEl = null; sync(true);
+    });
+    el.addEventListener('dragover', function(e){
+      e.preventDefault();
+      if(!dragEl || dragEl === el){ return; }
+      var b = el.getBoundingClientRect();
+      if(e.clientY < b.top + b.height / 2){ list.insertBefore(dragEl, el); }
+      else { list.insertBefore(dragEl, el.nextElementSibling); }
+    });
+  });
+  window.ojArrangeMove = function(btn, dir){
+    var el = btn.closest('.arrange-item');
+    var sib = dir < 0 ? el.previousElementSibling : el.nextElementSibling;
+    if(!sib || !sib.classList.contains('arrange-item')){ return; }
+    if(dir < 0){ list.insertBefore(el, sib); } else { list.insertBefore(sib, el); }
+    sync(true);
+  };
+  sync(false);
+})();
+</script>"""
+            return self.send(200, page("编辑题单", body, user, "lists", extra_script=script))
 
         m = re.fullmatch(r"/list/(\d+)", path)
         if m:
@@ -2307,64 +2434,105 @@ ticketKind(document.getElementById('kindSel').value);
             if not l or not core.can_see(user, l["domain"], l["owner_uid"], "problem"):
                 conn.close()
                 return self.send(404, page("404", "<div class='card'>题单不存在</div>", user))
+            q = self.params()
+            tab = q.get("tab", "desc")
+            if tab not in ("desc", "problems"):
+                tab = "desc"
+            flash = ""
+            if q.get("msg"):
+                flash = f'<div class="flash">{esc(q["msg"])}</div>'
+            if q.get("err"):
+                flash = f'<div class="err">{esc(q["err"])}</div>'
             can_edit = bool(user and (user["uid"] == l["owner_uid"] or core.has_perm(user, "problem")))
             items = [i for i in core.list_items(lid)
                      if i["title"] and core.can_see_row(user, i, "problem")]
             passed = core.user_ac_pids(user["uid"]) if user else set()
-            trs = ""
-            first_unsolved, done = None, 0
-            for idx, i in enumerate(items, 1):
-                ok = i["problem_id"] in passed
-                if ok:
+            total = len(items)
+            done, first_unsolved = 0, None
+            for i in items:
+                if i["problem_id"] in passed:
                     done += 1
                 elif first_unsolved is None:
                     first_unsolved = i["problem_id"]
-                state = ('<span class="hack-ok">✓ 已通过</span>' if ok
-                         else ('<span class="meta">未通过</span>' if user else '<span class="meta">—</span>'))
-                rm = (f'<td><form class="inline" method="post" action="/list/{lid}/remove_problem" '
-                      f'onsubmit="return confirm(\'从题单移除题目 #{i["problem_id"]}？\')">'
-                      f'<input type="hidden" name="problem_id" value="{i["problem_id"]}">'
-                      f'<button class="btn red sm" type="submit">移除</button></form></td>') if can_edit else ""
-                trs += (f'<tr><td>{idx}</td><td><a href="/problem/{i["problem_id"]}">{i["problem_id"]}. '
-                        f'{esc(i["title"])}</a></td><td>{self.diff_badge(i["difficulty"])}</td>'
-                        f'<td>{self.tag_badges(i["tags"])}</td><td class="meta">{esc(i["note"] or "")}</td>'
-                        f'<td>{state}</td>{rm}</tr>')
-            total = len(items)
             pct = int(done * 100 / total) if total else 0
-            add_box = ""
-            if can_edit:
-                add_box = f"""<div class="card"><h3>添加题目</h3>
-<form class="row" method="post" action="/list/{lid}/add_problem" style="align-items:end">
-<div><label>题号</label><input name="problem_id" placeholder="如 12" required></div>
-<div style="flex:2"><label>备注（选填）</label><input name="note" placeholder="如：先做这题再看下一题"></div>
-<div style="flex:0 0 auto"><button class="btn" type="submit">加入题单</button></div></form></div>"""
-            start = (f'<a class="btn" href="/problem/{first_unsolved}">继续练习</a>' if first_unsolved and user
-                     else ('<a class="btn" href="/problem/{0}">开始练习</a>'.format(items[0]["problem_id"])
-                           if items and user else ""))
+            dom_badge = self.domain_badge(l["domain"]) if core.has_perm(user, "problem") else ""
+
+            prog = ""
+            if user and total:
+                prog = (f'<div class="prog" style="margin-top:10px"><i style="width:{pct}%"></i></div>'
+                        f'<div class="prog-txt">已通过 {done}/{total} 题</div>')
             tools = ""
             if can_edit:
                 tools = f"""<div class="btnline" style="margin-top:12px">
-<a class="btn blue sm" href="/list/{lid}/edit">编辑题单</a>
-<form class="inline" method="post" action="/list/{lid}/delete" onsubmit="return confirm('删除该题单？不会删除题目本身。')">
+<a class="btn blue sm" href="/list/{lid}/edit?tab=basic">编辑题单</a>
+<a class="btn grey sm" href="/list/{lid}/edit?tab=arrange">题目编排</a>
+<form class="inline" method="post" action="/list/{lid}/delete"
+ onsubmit="return confirm('删除该题单？不会删除题目本身。')">
 <button class="btn red sm" type="submit">删除题单</button></form></div>"""
-            dom_badge = self.domain_badge(l["domain"]) if core.has_perm(user, "problem") else ""
-            side = f"""<aside class="detail-side">
-<div class="card"><h3>题单信息</h3><dl class="info-list">
+            start_btn = ""
+            if user and total:
+                go = first_unsolved if first_unsolved is not None else items[0]["problem_id"]
+                start_btn = (f'<a class="btn" href="/problem/{go}">{"继续练习" if first_unsolved is not None else "开始练习"}</a>')
+
+            tab_bar = f"""<div class="tabs"><a class="tab" href="/lists">题单广场</a>
+<a class="tab {'sel' if tab == 'desc' else ''}" href="/list/{lid}?tab=desc">题单简介</a>
+<a class="tab {'sel' if tab == 'problems' else ''}" href="/list/{lid}?tab=problems">题目列表</a></div>"""
+            head = f"""<div class="card page-head"><div><h1>{esc(l['title'])} {dom_badge}</h1>
+<p class="meta">{total} 道题 · 创建者 {esc(l['owner_name'])} · 更新于 {esc(l['updated_at'])}</p></div>
+<div class="head-stats"><div><b>{done if user else total}</b>{'已通过' if user else '题目'}</div>
+<div><b>{pct if user else 0}%</b>完成度</div></div></div>"""
+
+            if tab == "desc":
+                desc = core.md_render(l["description"] or "") or '<p class="meta">还没有写说明。</p>'
+                main = (f'<div class="card"><h2>题单说明</h2><div class="desc md-body">{desc}</div></div>')
+                side = f"""<aside class="detail-side"><div class="card"><h3>题单信息</h3><dl class="info-list">
 <dt>创建者</dt><dd><a href="/user/{l['owner_uid']}">{esc(l['owner_name'])}</a></dd>
 <dt>题目数</dt><dd>{total}</dd><dt>更新时间</dt><dd class="meta">{esc(l['updated_at'])}</dd></dl>
-{f'<div class="prog" style="margin-top:10px"><i style="width:{pct}%"></i></div><div class="prog-txt">已通过 {done}/{total} 题</div>' if user else ''}
-<div class="side-links" style="margin-top:10px">{start}</div>{tools}</div>
-<div class="card"><h3>说明</h3><div class="desc">{core.md_render(l['description'] or '') or '<span class="meta">暂无说明</span>'}</div></div>
-</aside>"""
-            body = f"""<div class="tabs"><a class="tab" href="/lists">题单广场</a>
-<a class="tab sel" href="/list/{lid}">{esc(l['title'])}</a></div>
-<div class="card page-head"><div><h1>{esc(l['title'])} {dom_badge}</h1>
-<p class="meta">{total} 道题 · 创建者 {esc(l['owner_name'])}</p></div>
-<div class="head-stats"><div><b>{done if user else total}</b>{'已通过' if user else '题目'}</div>
-<div><b>{pct if user else 0}%</b>完成度</div></div></div>
-<div class="detail-grid"><div class="detail-main">
-<div class="card">{f'<table><tr><th>#</th><th>题目</th><th>难度</th><th>标签</th><th>备注</th><th>状态</th>' + ('<th>操作</th>' if can_edit else '') + '</tr>' + trs + '</table>' if items else '<p class="meta">题单还是空的。</p>'}</div>
-{add_box}</div>{side}</div>"""
+{prog}<div class="side-links" style="margin-top:10px">{start_btn}
+<a href="/list/{lid}?tab=problems">查看题目列表 →</a></div>{tools}</div></aside>"""
+                body = (tab_bar + flash + head +
+                        f'<div class="detail-grid"><div class="detail-main">{main}</div>{side}</div>')
+            else:
+                trs = ""
+                for idx, i in enumerate(items, 1):
+                    ok = i["problem_id"] in passed
+                    if user:
+                        mark = ('<span class="pv pv-ac nowrap" title="已通过">✓</span>' if ok
+                                else '<span class="pv pv-wa nowrap" title="尚未通过">✗</span>')
+                    else:
+                        mark = '<span class="pv pv-none nowrap">–</span>'
+                    rm = ""
+                    if can_edit:
+                        rm = (f'<td class="nowrap"><form class="inline" method="post" '
+                              f'action="/list/{lid}/remove_problem" '
+                              f'onsubmit="return confirm(\'从题单移除题目 #{i["problem_id"]}？\')">'
+                              f'<input type="hidden" name="problem_id" value="{i["problem_id"]}">'
+                              f'<input type="hidden" name="tab" value="problems">'
+                              f'<button class="btn red sm" type="submit">移除</button></form></td>')
+                    trs += (f'<tr><td class="pv-cell">{mark}</td><td>{i["problem_id"]}</td>'
+                            f'<td><a href="/problem/{i["problem_id"]}">{esc(i["title"])}</a></td>'
+                            f'<td class="nowrap">{self.diff_badge(i["difficulty"])}</td>'
+                            f'<td>{self.tag_badges(i["tags"])}</td>'
+                            f'<td class="meta">{esc(i["note"] or "")}</td>{rm}</tr>')
+                add_box = ""
+                if can_edit:
+                    n_now = core.count_list_items(lid)
+                    limited = not core.has_perm(user, "problem")
+                    cap = (f'（{n_now}/{core.MAX_LIST_ITEMS}）' if limited else f'（{n_now} 道，管理员不限）')
+                    add_box = f"""<div class="card"><h3>添加题目 {cap}</h3>
+<form class="row" method="post" action="/list/{lid}/add_problem" style="align-items:end">
+<div><label>题号</label><input name="problem_id" required></div>
+<div style="flex:2"><label>备注（选填）</label><input name="note"></div>
+<input type="hidden" name="tab" value="problems">
+<div style="flex:0 0 auto"><button class="btn" type="submit">加入题单</button></div></form>
+<p class="meta" style="margin-top:8px">要调整顺序，去 <a href="/list/{lid}/edit?tab=arrange">题目编排</a>。</p></div>"""
+                rm_th = "<th>操作</th>" if can_edit else ""
+                colspan = 7 if can_edit else 6
+                table = (f'<div class="card"><table><tr><th>通过</th><th>编号</th><th>题目</th>'
+                         f'<th>难度</th><th>标签</th><th>备注</th>{rm_th}</tr>'
+                         + (trs or f'<tr><td colspan="{colspan}">题单还是空的。</td></tr>')
+                         + '</table></div>')
+                body = tab_bar + flash + head + f'<div class="detail-main">{table}{add_box}</div>'
             conn.close()
             return self.send(200, page(l["title"], body, user, "lists"))
 
@@ -3695,6 +3863,23 @@ document.getElementById('submitBtn').onclick=function(){
 {prob_rows or '<tr><td colspan="5">暂无题目</td></tr>'}</table>{prob_pager}</div>""" if P["problem"] else "")
             ct_card = (f"""<div class="card"><h2>比赛管理</h2><table><tr><th>ID</th><th>名称</th><th>举办者</th><th>域</th><th>操作</th></tr>
 {ct_rows or '<tr><td colspan="5">暂无比赛</td></tr>'}</table>{ct_pager}</div>""" if P["contest"] else "")
+            lists_card = ""
+            if P["problem"]:
+                lrows = ""
+                l_list, l_pager = self.paginate(core.list_lists(viewer=user), key="lpage", per_page=30)
+                for l_ in l_list:
+                    lrows += f"""<tr><td>{l_['id']}</td>
+<td><a href="/list/{l_['id']}">{esc(l_['title'])}</a></td>
+<td class="meta">{esc(l_['owner_name'] or l_['owner_uid'])}</td><td>{l_['n_items']}</td>
+<td>{self.domain_badge(l_['domain'])}</td>
+<td><form class="inline" method="post" action="/list/{l_['id']}/delete"
+ onsubmit="return confirm('删除题单 #{l_['id']}？只删题单，不删题目本身。')">
+<input type="hidden" name="back" value="/manage?tab=problems">
+<button class="btn red sm" type="submit">删除</button></form></td></tr>"""
+                lists_card = f"""<div class="card"><h2>题单管理</h2>
+<p class="meta">全站题单（含隐藏）。可以进题单查看内容，也可以直接删除；删除不会影响题目本身。</p>
+<table><tr><th>ID</th><th>标题</th><th>创建者</th><th>题目数</th><th>域</th><th>操作</th></tr>
+{lrows or '<tr><td colspan="6">暂无题单</td></tr>'}</table>{l_pager}</div>"""
             user_card = (f"""<div class="card"><h2>用户管理</h2>
 <p class="meta">每行可直接「改名」（用户目录会一起改名，历史提交/专栏/讨论署名同步更新）或「重置密码」
 （生成随机串并在下一页显示一次，该用户会被强制下线，适合用户忘记密码时使用）。</p>
@@ -3964,8 +4149,8 @@ IP 来自 Cloudflare 隧道 → nginx 还原的真实地址；用户重新登录
 <p class="meta">管理功能已按类别拆到上面的选项卡，点标签切换即可；每个操作完成后会自动回到你所在的选项卡。</p></div>{rules}"""
 
             panels = [("overview", "概览", job_html + overview)]
-            if prob_card:
-                panels.append(("problems", "题目", prob_card))
+            if prob_card or lists_card:
+                panels.append(("problems", "题目&题单管理", prob_card + lists_card))
             if ct_card or rating_card:
                 panels.append(("contests", "比赛", ct_card + rating_card))
             if discuss_card:
@@ -4346,7 +4531,7 @@ setInterval(function(){
                                            "<div class='card'><a href='/list/new'>返回</a></div>", user))
             return self.send(303, "", headers=[("Location", f"/list/{lid}")])
 
-        m = re.fullmatch(r"/list/(\d+)/(edit|delete|add_problem|remove_problem)", path)
+        m = re.fullmatch(r"/list/(\d+)/(edit|delete|add_problem|remove_problem|reorder)", path)
         if m:
             lid, act = int(m.group(1)), m.group(2)
             l = core.get_list(lid)
@@ -4363,27 +4548,53 @@ setInterval(function(){
                                            p.get("domain", "public"))
                 if not ok:
                     return self.send(200, page("保存失败", f"<div class='err'>{esc(err)}</div>"
-                                               f"<div class='card'><a href='/list/{lid}/edit'>返回</a></div>", user))
-            elif act == "delete":
+                                               f"<div class='card'><a href='/list/{lid}/edit?tab=basic'>返回</a></div>", user))
+                return self.send(303, "", headers=[("Location",
+                                 f"/list/{lid}/edit?tab=basic&msg=" + urllib.parse.quote("基本信息已保存"))])
+            if act == "delete":
                 core.delete_list(lid)
-                return self.send(303, "", headers=[("Location", "/lists")])
-            elif act == "add_problem":
+                back = (p.get("back") or "/lists").strip()
+                if not back.startswith("/"):
+                    back = "/lists"
+                sep = "&" if "?" in back else "?"
+                return self.send(303, "", headers=[("Location", back + sep + "msg=" +
+                                                   urllib.parse.quote("题单已删除"))])
+            if act == "reorder":
+                order = [x.strip() for x in (p.get("order", "") or "").split(",") if x.strip()]
+                n = core.reorder_list_items(lid, order)
+                return self.send(303, "", headers=[("Location",
+                                 f"/list/{lid}/edit?tab=arrange&msg=" +
+                                 urllib.parse.quote(f"顺序已保存（{n} 道题）"))])
+            if act == "add_problem":
                 raw = (p.get("problem_id", "") or "").strip()
                 if not re.fullmatch(r"\d+", raw):
-                    return self.send(200, page("添加失败", "<div class='err'>请输入合法的题号</div>"
-                                               f"<div class='card'><a href='/list/{lid}'>返回</a></div>", user))
+                    return self.send(303, "", headers=[("Location",
+                                     f"/list/{lid}/edit?tab=arrange&err=" +
+                                     urllib.parse.quote("请输入合法的题号"))])
                 pid = int(raw)
                 if not self.visible(user, "problem", pid):
                     return self.hidden_404(user, "题目")
-                ok, err = core.add_list_problem(lid, pid, p.get("note", ""))
+                limit = None if core.has_perm(user, "problem") else core.MAX_LIST_ITEMS
+                ok, err = core.add_list_problem(lid, pid, p.get("note", ""), limit=limit)
                 if not ok:
-                    return self.send(200, page("添加失败", f"<div class='err'>{esc(err)}</div>"
-                                               f"<div class='card'><a href='/list/{lid}'>返回</a></div>", user))
-            else:
-                raw = (p.get("problem_id", "") or "").strip()
-                if raw.isdigit():
-                    core.remove_list_problem(lid, int(raw))
-            return self.send(303, "", headers=[("Location", f"/list/{lid}")])
+                    return self.send(303, "", headers=[("Location",
+                                     f"/list/{lid}/edit?tab=arrange&err=" + urllib.parse.quote(err))])
+                dest = (f"/list/{lid}?tab=problems" if p.get("tab") == "problems"
+                        else f"/list/{lid}/edit?tab=arrange")
+                sep = "&" if "?" in dest else "?"
+                return self.send(303, "", headers=[("Location", dest + sep + "msg=" +
+                                                   urllib.parse.quote(f"已添加题目 #{pid}"))])
+            # remove_problem
+            raw = (p.get("problem_id", "") or "").strip()
+            if raw.isdigit():
+                core.remove_list_problem(lid, int(raw))
+            dest = (f"/list/{lid}?tab=problems" if p.get("tab") == "problems"
+                    else f"/list/{lid}/edit?tab=arrange")
+            sep = "&" if "?" in dest else "?"
+            return self.send(303, "", headers=[("Location", dest + sep + "msg=" +
+                                               urllib.parse.quote("已从题单移除"))])
+
+        # ===================== 账号设置 POST =====================            return self.send(303, "", headers=[("Location", f"/list/{lid}")])
 
         # ===================== 账号设置 POST =====================
         if path == "/settings/profile":
@@ -4425,8 +4636,13 @@ setInterval(function(){
                 return self.send(403, page("403", "<div class='card'>无权修改该题单</div>", user))
             if not self.visible(user, "problem", pid):
                 return self.hidden_404(user, "题目")
-            core.add_list_problem(lid, pid)
-            return self.send(303, "", headers=[("Location", f"/list/{lid}")])
+            limit = None if core.has_perm(user, "problem") else core.MAX_LIST_ITEMS
+            ok, err = core.add_list_problem(lid, pid, limit=limit)
+            if not ok:
+                return self.send(303, "", headers=[("Location", f"/list/{lid}?err=" +
+                                                   urllib.parse.quote(err))])
+            return self.send(303, "", headers=[("Location", f"/list/{lid}?tab=problems&msg=" +
+                                               urllib.parse.quote(f"已加入题单：#{pid}"))])
 
         # ===================== 专栏文章 POST =====================
         if path == "/articles/new":

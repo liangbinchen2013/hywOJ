@@ -5133,7 +5133,18 @@ def list_items(lid):
     return rows
 
 
-def add_list_problem(lid, pid, note=""):
+# 普通用户每题单最多放这么多题（管理员/题管不限）；洛谷也是 50
+MAX_LIST_ITEMS = 50
+
+
+def count_list_items(lid):
+    conn = db()
+    n = conn.execute("SELECT COUNT(*) FROM problem_list_items WHERE list_id=?", (lid,)).fetchone()[0]
+    conn.close()
+    return n
+
+
+def add_list_problem(lid, pid, note="", limit=None):
     conn = db()
     p = conn.execute("SELECT id FROM problems WHERE id=?", (pid,)).fetchone()
     if not p:
@@ -5143,6 +5154,12 @@ def add_list_problem(lid, pid, note=""):
                     (lid, pid)).fetchone():
         conn.close()
         return False, "该题已在题单中"
+    if limit:
+        n = conn.execute("SELECT COUNT(*) FROM problem_list_items WHERE list_id=?",
+                         (lid,)).fetchone()[0]
+        if n >= int(limit):
+            conn.close()
+            return False, f"每题单最多 {int(limit)} 道题，请分成多个题单"
     nxt = conn.execute("SELECT COALESCE(MAX(sort_order),0)+1 FROM problem_list_items WHERE list_id=?",
                        (lid,)).fetchone()[0]
     conn.execute("INSERT INTO problem_list_items (list_id,problem_id,note,sort_order) VALUES (?,?,?,?)",
@@ -5159,6 +5176,28 @@ def remove_list_problem(lid, pid):
     conn.execute("UPDATE problem_lists SET updated_at=datetime('now','localtime') WHERE id=?", (lid,))
     conn.commit()
     conn.close()
+
+
+def reorder_list_items(lid, ordered_pids):
+    """按给定的题号顺序重排题单（只认这个题单里现有的题，其它忽略）。"""
+    conn = db()
+    have = {r[0] for r in conn.execute(
+        "SELECT problem_id FROM problem_list_items WHERE list_id=?", (lid,)).fetchall()}
+    seq = [int(x) for x in ordered_pids if str(x).strip().isdigit() and int(x) in have]
+    seen, order = set(), []
+    for pid in seq:                     # 去重，保持首次出现的位置
+        if pid not in seen:
+            seen.add(pid)
+            order.append(pid)
+    for pid in sorted(have - seen):     # 没传的按原顺序补在后面
+        order.append(pid)
+    for i, pid in enumerate(order):
+        conn.execute("UPDATE problem_list_items SET sort_order=? WHERE list_id=? AND problem_id=?",
+                     (i + 1, lid, pid))
+    conn.execute("UPDATE problem_lists SET updated_at=datetime('now','localtime') WHERE id=?", (lid,))
+    conn.commit()
+    conn.close()
+    return len(order)
 
 
 def user_ac_pids(uid):
