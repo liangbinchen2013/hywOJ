@@ -272,7 +272,7 @@ nav{display:flex;gap:2px;flex:1}
 .nav-item{color:#94a3b8;text-decoration:none;padding:8px 14px;border-radius:6px;font-size:14px}
 .nav-item:hover{background:#152b46;color:#fff}
 .nav-item.sel{background:#2f6db5;color:#fff}
-.user-area{display:flex;align-items:center;gap:12px;font-size:14px;white-space:nowrap}
+.user-area{display:flex;align-items:center;gap:12px;font-size:14px;white-space:nowrap;margin-left:auto}
 .user-area a{color:#2f6db5;text-decoration:none}
 .uid-badge{background:#152b46;color:#2f6db5;padding:2px 8px;border-radius:10px;font-size:12px}
 .admin-badge{background:#e0566b;color:#fff;padding:2px 8px;border-radius:10px;font-size:12px}
@@ -712,7 +712,7 @@ header .brand{font-size:19px}
   box-shadow:0 0 0 4px rgba(47,109,181,.10)}
 .menu-btn{display:none; align-items:center; justify-content:center; width:34px; height:34px;
   border:1px solid var(--ui-border); background:#fff; border-radius:8px; color:var(--ui-ink); cursor:pointer}
-.shell{display:grid; grid-template-columns:212px minmax(0,1fr) 284px; gap:20px;
+.shell{display:grid; grid-template-columns:212px minmax(0,1fr); gap:20px;
   max-width:1440px; margin:20px auto 44px; padding:0 20px; align-items:start}
 .side{position:sticky; top:74px; background:#fff; border:1px solid var(--ui-border);
   border-radius:12px; padding:10px 8px; box-shadow:var(--ui-shadow);
@@ -728,7 +728,6 @@ header .brand{font-size:19px}
 .side a.sel svg{opacity:1}
 .side .dot{margin-left:auto; background:#e0566b; color:#fff; font-size:11px; line-height:16px;
   padding:0 6px; border-radius:9px}
-.shell.norail{grid-template-columns:212px minmax(0,1fr)}
 .main{min-width:0}
 .main>h1:first-child{margin-top:2px}
 .rail{position:sticky; top:74px; display:flex; flex-direction:column; gap:12px}
@@ -1020,7 +1019,7 @@ def _right_rail(user):
     return '<aside class="rail">' + user_card + stat_card + notice_card + '</aside>'
 
 
-def page(title, body, user=None, active="", extra_head="", extra_script="", rail=True):
+def page(title, body, user=None, active="", extra_head="", extra_script="", rail=False):
     groups = [
         ("", [("/", "主页", "home", "home"), ("/problems", "题库", "problems", "book"),
               ("/lists", "题单", "lists", "list"), ("/contests", "比赛", "contests", "flag")]),
@@ -1063,14 +1062,14 @@ def page(title, body, user=None, active="", extra_head="", extra_script="", rail
         badge = ('<span class="nav-dot">%s</span>' % (unread if unread < 100 else "99+")) if unread else ""
         user_html = ('<div class="user-area"><span class="uid-badge">UID %s</span>'
                      '<a href="/notifications" title="通知">%s%s</a>'
-                     '<a href="/user/%s">%s</a><a href="/settings">设置</a>'
+                     '<a href="/user/%s">%s</a>'
                      '<a href="/logout">登出</a></div>'
                      % (user["uid"], _icon("bell", 17), badge, user["uid"], uname))
     else:
         user_html = ('<div class="user-area"><a href="/login">登录</a>'
                      '<a href="/register">注册</a></div>')
     rail_html = _right_rail(user) if rail else ""
-    shell_cls = "shell" if rail else "shell norail"
+    shell_cls = "shell"
     return """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>%s - hywOJ</title>%s%s
