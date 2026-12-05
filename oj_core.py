@@ -397,7 +397,8 @@ def init_db():
     for col, ddl in (("perm_target", "TEXT DEFAULT ''"),      # 权限变更工单：目标权限
                      ("perm_action", "TEXT DEFAULT ''"),      # grant / revoke
                      ("improve_item", "TEXT DEFAULT ''"),     # 题目完善工单：完善事项类别
-                     ("article_id", "INTEGER DEFAULT 0")):    # 专栏/题解审核工单：文章号
+                     ("article_id", "INTEGER DEFAULT 0"),     # 专栏/题解审核工单：文章号
+                     ("mute_days", "INTEGER DEFAULT 0")):     # 自请禁言工单：禁言天数（0=永久）
         if col not in tkcols:
             c.execute(f"ALTER TABLE tickets ADD COLUMN {col} {ddl}")
     # 题目「题解通道」开关：是否允许该题提交题解（历史题目默认开）
@@ -4276,7 +4277,7 @@ def unfinished_ticket_count(uid, kind=None):
 
 
 def create_ticket(uid, username, kind, title, content, problem_id=0, contest_id=0,
-                  perm_target="", perm_action="", improve_item="", article_id=0):
+                  perm_target="", perm_action="", improve_item="", article_id=0, mute_days=0):
     kind = kind if kind in TICKET_TYPE_LABELS else "consult"
     title, content = (title or "").strip(), (content or "").strip()
     if not title or not content:
@@ -4299,8 +4300,8 @@ def create_ticket(uid, username, kind, title, content, problem_id=0, contest_id=
         if perm_target not in dict(PERM_TARGETS):
             perm_target = ""
         perm_action = perm_action if perm_action in ("grant", "revoke") else "grant"
-        if perm_target == "mute" and perm_action == "grant":
-            perm_action = "revoke"       # 禁言状态只能申请解除
+        if perm_target == "mute" and perm_action == "grant" and muted:
+            return None, "你已处于禁言状态，无需再次申请禁言"
     else:
         perm_target, perm_action = "", ""
 
@@ -4317,6 +4318,14 @@ def create_ticket(uid, username, kind, title, content, problem_id=0, contest_id=
     improve_item = (improve_item if improve_item in PROBLEM_IMPROVE_LABELS else "other") \
         if kind == "problem" else ""
     aid_rel = int(article_id or 0) if kind == "article" else 0
+    if kind == "perm" and perm_target == "mute" and perm_action == "grant":
+        try:
+            md = int(mute_days or 0)
+        except (TypeError, ValueError):
+            md = 7
+        mute_days = max(0, min(30, md))   # 0 = 永久
+    else:
+        mute_days = 0
 
     conn = db()
     if kind == "problem":
@@ -4335,9 +4344,9 @@ def create_ticket(uid, username, kind, title, content, problem_id=0, contest_id=
             conn.close()
             return None, "要审核的文章不存在"
     cur = conn.execute("""INSERT INTO tickets (uid,username,kind,problem_id,contest_id,title,content,
-        perm_target,perm_action,improve_item,article_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        perm_target,perm_action,improve_item,article_id,mute_days) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (uid, username, kind, pid, cid, title, content,
-                        perm_target, perm_action, improve_item, aid_rel))
+                        perm_target, perm_action, improve_item, aid_rel, mute_days))
     conn.commit()
     conn.close()
     tid = cur.lastrowid
@@ -4451,8 +4460,18 @@ def approve_perm_ticket(tid, actor):
     if action == "unmute" or (target == "mute" and action == "revoke"):
         unmute_user(t["uid"])
         msg = "已解除该用户的禁言。"
+    elif target == "mute" and action == "grant":
+        try:
+            days = max(0, min(30, int(_uval(t, "mute_days", 0) or 0)))
+        except (TypeError, ValueError):
+            days = 7
+        ok, err = mute_user(t["uid"], days=days,
+                            reason=f"本人申请禁言（工单 #{tid}）", by_uid=actor["uid"])
+        if not ok:
+            return False, err
+        msg = f"已按本人申请禁言{'永久' if days <= 0 else str(days) + ' 天'}。"
     elif target == "mute":
-        return False, "「禁言状态」只能申请解除"
+        return False, "「禁言状态」只能申请解除或本人自请禁言"
     elif target in dict(PERM_TARGETS):
         give = (action == "grant")
         cur = get_perms(t["uid"])

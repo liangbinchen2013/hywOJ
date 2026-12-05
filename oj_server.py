@@ -2088,12 +2088,15 @@ class Handler(BaseHTTPRequestHandler):
 <div class="card"><form method="post" action="/tickets/new">
 <label>工单类型</label><select name="kind" id="kindSel" onchange="ticketKind(this.value)">{type_opts}</select>
 <div id="permRow" style="display:none"><div class="row">
-<div><label>申请项</label><select name="perm_target">{perm_opts}</select></div>
-<div><label>申请 / 申请解除</label><select name="perm_action">
+<div><label>申请项</label><select name="perm_target" id="permTarget" onchange="ticketKind(document.getElementById('kindSel').value)">{perm_opts}</select></div>
+<div><label>申请 / 申请解除</label><select name="perm_action" id="permAction" onchange="ticketKind(document.getElementById('kindSel').value)">
 <option value="grant" {'selected' if not muted else ''}>申请获得</option>
 <option value="revoke" {'selected' if muted else ''}>申请解除</option></select></div></div>
+<div id="muteDayRow" style="display:none">
+<label>自请禁言天数（1~30，0 为永久）</label><input name="mute_days" type="number" min="0" max="30" value="7">
+<p class="meta">仅用于自己申请禁言；管理员批准后生效。想提前结束仍可提交「禁言状态 + 申请解除」。</p></div>
 <p class="meta">申请管理权限：选对应权限项 +「申请获得」；撤销已有权限：选「申请解除」；
-被禁言后在申请项选择「禁言状态」+「申请解除」即可，<b>不需要申请任何管理权限</b>。</p></div>
+<b>自己申请禁言</b>：选「禁言状态」+「申请获得」并填天数；被禁言后申请解除：选「禁言状态」+「申请解除」，不需要申请任何管理权限。</p></div>
 <div id="probRow" style="display:none">
 <label>相关题目</label><select name="problem_id" id="problem_id"><option value="0">不指定</option>{prob_opts}</select>
 <p class="meta">「题目完善」与「申请/撤销题解」需选择相关题目，其中<b>题目完善必须选择</b>。</p></div>
@@ -2115,6 +2118,10 @@ function ticketKind(v){{
   document.getElementById('ctRow').style.display=isCt?'':'none';
   document.getElementById('improveRow').style.display=isImp?'':'none';
   document.getElementById('permRow').style.display=isPerm?'':'none';
+  var mu = isPerm && document.getElementById('permTarget').value==='mute'
+    && document.getElementById('permAction').value==='grant';
+  document.getElementById('muteDayRow').style.display=mu?'':'none';
+  document.querySelector('[name="mute_days"]').disabled=!mu;
   // 隐藏的关联项一并禁用，避免误提交：申请比赛工单不再携带「相关题目」字段
   document.getElementById('problem_id').disabled=!isProb;
   document.getElementById('contest_id').disabled=!isCt;
@@ -2156,8 +2163,12 @@ ticketKind(document.getElementById('kindSel').value);
                 act = {"grant": "申请获得", "revoke": "申请解除", "unmute": "申请解除"}.get(
                     (t["perm_action"] or "grant"), "申请获得")
                 target = dict(core.PERM_TARGETS).get((t["perm_target"] or ""), "（未指定）")
+                extra = ""
+                if (t["perm_target"] or "") == "mute" and (t["perm_action"] or "") == "grant":
+                    md = int(t["mute_days"] or 0)
+                    extra = f'，期限 {"永久" if md <= 0 else str(md) + " 天"}'
                 perm_info = (f'<div class="rulebox"><b>权限变更申请：</b>{esc(act)} · '
-                             f'申请项 {esc(target)}</div>')
+                             f'申请项 {esc(target)}{esc(extra)}</div>')
             rel_info = ""
             pid_rel = int(t["problem_id"] or 0)
             cid_rel = int(t["contest_id"] or 0)
@@ -4756,7 +4767,7 @@ setInterval(function(){
                                           p.get("kind", "consult"), p.get("title", ""), p.get("content", ""),
                                           p.get("problem_id", "0"), p.get("contest_id", "0"),
                                           p.get("perm_target", ""), p.get("perm_action", ""),
-                                          p.get("improve_item", ""))
+                                          p.get("improve_item", ""), mute_days=p.get("mute_days", "7"))
             if not tid:
                 return self.send(200, page("提交失败", f"<div class='err'>{esc(err)}</div>"
                                            "<div class='card'><a href='/tickets/new'>返回</a></div>", user))
