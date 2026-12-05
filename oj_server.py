@@ -768,6 +768,23 @@ header .brand{font-size:19px}
   body.nav-open .side{transform:none; box-shadow:0 12px 40px rgba(16,35,63,.18)}
   body.nav-open::after{content:''; position:fixed; inset:56px 0 0; background:rgba(16,35,63,.22); z-index:65}
 }
+/* ===== 半屏 IDE：整屏铺满，题面 / 代码各自内部滚动，页面本身不再被撑出长空白 =====
+   原来两栏是 max-height:80vh，窄屏又堆叠成两行，整页会被撑到近两倍视口高，
+   往下滚只能看到一片空白；这里给 .ide-split 一个精确的「剩余视口高度」，
+   两栏（窄屏时上下两行）平分它，靠各自的 overflow:auto 浏览长内容，并锁住整页滚动。
+   140px ≈ 顶栏 56~60 + shell 上边距 12~20 + tabs 43 + tabs 下边距 16（下边距已归零）。 */
+body.ide-page{overflow:hidden}
+body.ide-page .shell{margin-bottom:0}
+body.ide-page .ide-split{height:calc(100vh - 140px);height:calc(100dvh - 140px);
+  max-height:none;min-height:0;grid-template-rows:minmax(0,1fr)}
+body.ide-page .ide-left,body.ide-page .ide-right{max-height:none;height:auto;min-height:0;
+  overflow:auto;overscroll-behavior:contain}
+/* 矮屏时编辑器跟着视口缩短，减少右栏内还要滚很久才能看到完整代码 */
+body.ide-page .CodeMirror{height:clamp(180px,calc(100vh - 300px),480px)}
+@media(max-width:800px){
+  body.ide-page .ide-split{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,1fr)}
+  body.ide-page .CodeMirror{height:clamp(180px,calc(50vh - 110px),420px)}
+}
 """
 
 # 多组样例的增删脚本（创建/编辑题目共用）
@@ -1025,7 +1042,7 @@ def _right_rail(user):
     return '<aside class="rail">' + user_card + stat_card + notice_card + '</aside>'
 
 
-def page(title, body, user=None, active="", extra_head="", extra_script="", rail=False):
+def page(title, body, user=None, active="", extra_head="", extra_script="", rail=False, body_class=""):
     groups = [
         ("", [("/", "主页", "home", "home"), ("/problems", "题库", "problems", "book"),
               ("/lists", "题单", "lists", "list"), ("/contests", "比赛", "contests", "flag")]),
@@ -1079,7 +1096,7 @@ def page(title, body, user=None, active="", extra_head="", extra_script="", rail
     return """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>%s - hywOJ</title>%s%s
-<style>%s</style></head><body>
+<style>%s</style></head><body class="%s">
 <header><button class="menu-btn" onclick="document.body.classList.toggle('nav-open')"
   aria-label="菜单"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
   stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
@@ -1103,7 +1120,7 @@ function __renderMath(){
 }
 if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',__renderMath);}
 else{__renderMath();}
-</script></body></html>""" % (esc(title), CDN_KATEX_CSS, extra_head, CSS, user_html,
+</script></body></html>""" % (esc(title), CDN_KATEX_CSS, extra_head, CSS, body_class, user_html,
                               shell_cls, side, body, rail_html, CDN_KATEX_JS, CQQ_SCRIPT, extra_script)
 def redirect(loc):
     return ("", [("Location", loc)])
@@ -3070,7 +3087,8 @@ document.getElementById('submitBtn').onclick=function(btn){
 };
 </script>""")
             conn.close()
-            return self.send(200, page("IDE", body, user, "", head, script, rail=False))
+            return self.send(200, page("IDE", body, user, "", head, script,
+                                       rail=False, body_class="ide-page"))
 
         if path == "/submit":
             pid = self.params().get("problem_id", "")
