@@ -3634,11 +3634,13 @@ document.getElementById('submitBtn').onclick=function(){
                         else:
                             act += (f'<form class="inline" method="post" action="/admin/mute_user">'
                                     f'<input type="hidden" name="uid" value="{u["uid"]}">'
+                                    f'<input type="hidden" name="reason" value="">'
                                     f'<select name="days" style="width:auto;display:inline-block;padding:4px 6px">'
                                     f'<option value="1">1 天</option><option value="7" selected>7 天</option>'
                                     f'<option value="30">30 天</option><option value="0">永久</option></select>'
-                                    f'<input name="reason" placeholder="原因（可选）" style="width:120px;display:inline-block;padding:4px 6px">'
-                                    f'<button class="btn orange sm" type="submit">禁言</button></form>')
+                                    f'<button class="btn orange sm" type="submit" '
+                                    f'onclick="var r=prompt(\'禁言原因（可留空）：\',\'\'); if(r===null){{return false;}} '
+                                    f'this.form.reason.value=r; return true;">禁言</button></form>')
                     else:
                         act = '<span class="meta">无权限</span>'
                 # 处罚（作弊者棕名 + 扣信用分）/ 撤销处罚
@@ -3655,25 +3657,28 @@ document.getElementById('submitBtn').onclick=function(){
                                 f'<select name="delta" style="width:auto;display:inline-block;padding:4px 6px">'
                                 f'<option value="10">扣 10 分</option><option value="20" selected>扣 20 分</option>'
                                 f'<option value="50">扣 50 分</option><option value="100">扣至 0</option></select>'
-                                f'<input name="reason" placeholder="处罚原因（可选）" style="width:130px;display:inline-block;padding:4px 6px">'
-                                f'<button class="btn red sm" type="submit">处罚</button></form>')
+                                f'<input type="hidden" name="reason" value="">'
+                                f'<button class="btn red sm" type="submit" '
+                                f'onclick="var r=prompt(\'处罚原因（会记录并通知本人）：\',\'\'); if(r===null){{return false;}} '
+                                f'this.form.reason.value=r; return true;">处罚</button></form>')
                 chk = ('<td><input type="checkbox" form="bulkUsers" name="uids" value="%d"></td>' % u["uid"]
                        if not (u["is_admin"] or u["uid"] == 1) else "<td></td>")
                 # 账号维护：改名 / 重置密码（拥有「用户」权限即可，含管理员账号）
                 acct = ""
                 if P["user"]:
-                    acct += (f'<form class="inline" method="post" action="/admin/rename_user" '
-                             f'onsubmit="return confirm(\'把 UID {u["uid"]} 改名为输入的用户名？改名后需用新用户名登录。\')">'
+                    # 改名：点按钮弹窗输入新用户名（不占表格宽度），取消则不提交
+                    acct += (f'<form class="inline" method="post" action="/admin/rename_user">'
                              f'<input type="hidden" name="uid" value="{u["uid"]}">'
-                             f'<input name="username" placeholder="新用户名" required maxlength="24" '
-                             f'style="width:118px;display:inline-block;padding:4px 6px">'
-                             f'<button class="btn grey sm" type="submit">改名</button></form>')
+                             f'<input type="hidden" name="username" value="">'
+                             f'<button class="btn grey sm" type="submit" '
+                             f'onclick="var v=prompt(\'把 UID {u["uid"]} 改名为（2~24 位，字母/数字/下划线/短横线/点）：\','
+                             f'\'{esc(u["username"])}\'); if(v===null){{return false;}} '
+                             f'this.form.username.value=v.trim(); '
+                             f'return confirm(\'确认改名为 \'+v.trim()+\'？改后需用新用户名登录。\');">改名</button></form>')
                     acct += (f'<form class="inline" method="post" action="/admin/reset_password" '
-                             f'onsubmit="return confirm(\'为 UID {u["uid"]} 生成随机新密码？该用户会被强制下线。\')">'
+                             f'onsubmit="return confirm(\'为 UID {u["uid"]} 生成 12 位随机新密码？该用户会被强制下线。\')">'
                              f'<input type="hidden" name="uid" value="{u["uid"]}">'
-                             f'<select name="length" style="width:auto;display:inline-block;padding:4px 6px">'
-                             f'<option value="8">8 位</option><option value="12" selected>12 位</option>'
-                             f'<option value="16">16 位</option></select>'
+                             f'<input type="hidden" name="length" value="12">'
                              f'<button class="btn orange sm" type="submit">重置密码</button></form>')
                 user_rows += f"""<tr>{chk}<td>{u['uid']}</td><td>{self.shown(u)}</td><td>{esc(u['nickname'])}</td>
 <td>{st}{mute_tag}{cheat_tag}</td><td>{credit_html}</td><td class="meta">{u['created_at']}</td><td class="btnline">{acct}{act}</td></tr>"""
@@ -3941,11 +3946,52 @@ IP 来自 Cloudflare 隧道 → nginx 还原的真实地址；用户重新登录
 <table><tr><th>IP</th><th>原因</th><th>时间</th><th>操作</th></tr>
 {ban_rows or '<tr><td colspan="4">暂无</td></tr>'}</table></div>"""
 
-            body = f"""<h1>管理面板</h1>{flash}{job_html}{perm_card}
-{rejudge_card}{judge_card}{prob_card}{ct_card}{rating_card}{discuss_card}{solution_card}{ticket_card}{user_card}{ip_card}{punish_card}{sandbox_card}
-<div class="warnbox">删除题目会连带删除该题的所有提交记录与文件，且不可恢复；建议先拍快照。封禁（含注销）只打标记并清除该用户会话，<b>不删除任何信息</b>；非管理员看到的署名统一为「封禁用户」，UID 永久保留不复用，可随时解封恢复。
+            # ---------- 选项卡（按功能分组，和题目页一样）----------
+            tab_sel = (self.params().get("tab") or "").strip()
+            st_site = site_stats()
+            n_ct = c.execute("SELECT COUNT(*) FROM contests").fetchone()[0]
+            n_disc = c.execute("SELECT COUNT(*) FROM discussions").fetchone()[0]
+            n_art = c.execute("SELECT COUNT(*) FROM articles").fetchone()[0]
+            n_tk = c.execute("SELECT COUNT(*) FROM tickets "
+                             "WHERE COALESCE(status,'open') NOT IN ('closed','rejected')").fetchone()[0]
+            rules = """<div class="warnbox">删除题目会连带删除该题的所有提交记录与文件，且不可恢复；建议先拍快照。封禁（含注销）只打标记并清除该用户会话，<b>不删除任何信息</b>；非管理员看到的署名统一为「封禁用户」，UID 永久保留不复用，可随时解封恢复。
 <b>禁言</b>只是禁止其发布讨论与普通工单（仍可提交权限变更工单申请解除，且同时只能有一个处理中的工单），不影响浏览、提交与评测。
 <b>处罚</b>用于标记作弊者：用户名全站显示为棕名、扣除信用分（0~100）、咕值中的基础信用项归零，并记录与通知本人；可多次处罚叠加扣分，也可撤销（解除棕名、信用分恢复满分，历史记录保留）。超级管理员与管理员账号不可被处罚。拥有任一管理权限的用户全站署名显示为<span class="name-admin">紫名</span>。</div>"""
+            overview = f"""<div class="card"><h2>站点概况</h2>
+<div class="head-stats"><div><b>{st_site['users']}</b>用户</div><div><b>{st_site['problems']}</b>题目</div>
+<div><b>{n_ct}</b>比赛</div><div><b>{st_site['submissions']}</b>提交</div>
+<div><b>{n_disc}</b>讨论</div><div><b>{n_art}</b>专栏</div><div><b>{n_tk}</b>待处理工单</div></div>
+<p class="meta">管理功能已按类别拆到上面的选项卡，点标签切换即可；每个操作完成后会自动回到你所在的选项卡。</p></div>{rules}"""
+
+            panels = [("overview", "概览", job_html + overview)]
+            if prob_card:
+                panels.append(("problems", "题目", prob_card))
+            if ct_card or rating_card:
+                panels.append(("contests", "比赛", ct_card + rating_card))
+            if discuss_card:
+                panels.append(("discuss", "讨论", discuss_card))
+            if solution_card:
+                panels.append(("articles", "专栏", solution_card))
+            if ticket_card:
+                panels.append(("tickets", f"工单（{n_tk}）", ticket_card))
+            if user_card:
+                panels.append(("users", "用户", user_card + punish_card))
+            judge_html = rejudge_card + judge_card + (sandbox_card if is_super else "")
+            if judge_html.strip():
+                panels.append(("judge", "评测", judge_html))
+            if perm_card:
+                panels.append(("perms", "权限", perm_card))
+            if ip_card:
+                panels.append(("security", "安全", ip_card))
+
+            keys = [x[0] for x in panels]
+            if tab_sel not in keys:
+                tab_sel = keys[0]
+            tab_bar = '<div class="tabs">' + "".join(
+                f'<a class="tab {"sel" if k == tab_sel else ""}" href="/manage?tab={k}">{lbl}</a>'
+                for k, lbl, _ in panels) + "</div>"
+            current_html = next(h for k, _, h in panels if k == tab_sel)
+            body = f"""<h1>管理面板</h1>{flash}{tab_bar}{current_html}"""
             poll = """<script>
 setInterval(function(){
   var box=document.getElementById('jobbox'); if(!box) return;
@@ -3954,6 +4000,17 @@ setInterval(function(){
       '<div>进度 '+j.done+'/'+j.total+' · 成功 '+j.ok+' · 失败 '+j.failed+'</div>';
   }).catch(function(){});
 },2000);
+/* 所有 POST 表单自动带上当前 tab，操作完还留在本选项卡 */
+(function(){
+  var tab = new URLSearchParams(location.search).get('tab') || 'overview';
+  document.querySelectorAll('form').forEach(function(f){
+    if((f.getAttribute('method')||'').toLowerCase() !== 'post'){ return; }
+    if(f.querySelector('input[name="tab"]')){ return; }
+    var i = document.createElement('input');
+    i.type='hidden'; i.name='tab'; i.value=tab;
+    f.appendChild(i);
+  });
+})();
 </script>"""
             conn.close()
             return self.send(200, page("管理", body, user, "manage", extra_script=poll))
@@ -5033,6 +5090,9 @@ setInterval(function(){
                 return self.send(403, page("403", "<div class='card'><h1>无权限</h1></div>", user))
             p = self.params()
             msg = ""
+            # 操作完回到原来的选项卡（表单里由页面脚本自动带上 tab）
+            _tb = (p.get("tab") or "").strip()
+            MSGBACK = ("/manage?" + (("tab=" + urllib.parse.quote(_tb) + "&") if _tb else "") + "msg=")
 
             if path == "/admin/set_domain":
                 kind = p.get("kind", "")
@@ -5042,21 +5102,21 @@ setInterval(function(){
             if path == "/admin/set_perms":
                 uid = int(p.get("uid", 0))
                 if uid == 1:
-                    return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                    return self.send(303, "", headers=[("Location", MSGBACK +
                                                        urllib.parse.quote("超级管理员权限不可修改"))])
                 pd = {k: bool(p.get("p_" + k)) for k, _, _ in core.PERMISSIONS}
                 core.set_perms(uid, pd)
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote("已更新用户权限"))])
 
             if path == "/admin/set_domain":
                 kind, ident, d = p.get("kind", ""), p.get("id", ""), p.get("domain", "public")
                 if kind not in ("problem", "contest") or not str(ident).isdigit():
-                    return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                    return self.send(303, "", headers=[("Location", MSGBACK +
                                                        urllib.parse.quote("参数不合法"))])
                 nd = (core.set_problem_domain(int(ident), d) if kind == "problem"
                       else core.set_contest_domain(int(ident), d))
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote("已设为「" + core.DOMAIN_LABELS[nd] + "」域"))])
 
             if path == "/admin/judge_pause":
@@ -5077,7 +5137,7 @@ setInterval(function(){
                     msg = "比赛 #%d 评测已%s" % (target, "暂停" if on else "恢复")
                 else:
                     msg = "参数不正确"
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg))])
 
             if path == "/admin/judge_stop":
@@ -5091,7 +5151,7 @@ setInterval(function(){
                 else:
                     killed = core.cancel_all_judges()
                     msg = "已停止全部运行中的评测（结束 %d 个容器）" % killed
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg))])
 
             if path == "/admin/sandbox_test":
@@ -5100,7 +5160,7 @@ setInterval(function(){
                     msg = "沙箱自检通过（%s）：容器内看不到 OJ 数据、无网络、无法提权。" % r.get("backend", "")
                 else:
                     msg = "沙箱自检未通过：%s" % (r.get("err") or r.get("out") or "未知原因")[:160]
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg))])
 
             if path == "/admin/sandbox_bench":
@@ -5109,36 +5169,36 @@ setInterval(function(){
                        "每个测试点都是全新容器，整题评完还会再收尾重建一次，"
                        "这个开销可以直接接受。" % (b.get("avg_ms"), b.get("min_ms"),
                                                     b.get("max_ms"), b.get("rounds")))
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg))])
 
             if path == "/admin/delete_problem":
                 ok, msg = core.delete_problem(int(p.get("pid", 0)))
-                return self.send(303, "", headers=[("Location", "/manage?msg=" + urllib.parse.quote(msg))])
+                return self.send(303, "", headers=[("Location", MSGBACK + urllib.parse.quote(msg))])
 
             if path == "/admin/delete_contest":
                 ok, msg = core.delete_contest(int(p.get("cid", 0)))
-                return self.send(303, "", headers=[("Location", "/manage?msg=" + urllib.parse.quote(msg))])
+                return self.send(303, "", headers=[("Location", MSGBACK + urllib.parse.quote(msg))])
 
             if path == "/admin/ban_user":
                 ok, msg = core.ban_user(int(p.get("uid", 0)), by_uid=user["uid"])
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg or "已封禁该用户"))])
 
             if path == "/admin/unban_user":
                 ok, msg = core.unban_user(int(p.get("uid", 0)))
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg or "已解封该用户"))])
 
             if path == "/admin/rename_user":
                 ok, msg = core.admin_rename_user(int(p.get("uid", 0)), p.get("username", ""))
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg))])
 
             if path == "/admin/reset_password":
                 ok, pwd, who = core.admin_reset_password(int(p.get("uid", 0)), p.get("length", "12"))
                 if not ok:
-                    return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                    return self.send(303, "", headers=[("Location", MSGBACK +
                                                        urllib.parse.quote(who))])
                 self_note = ('<div class="warnbox">你重置的是自己的密码，当前登录态已失效 —— '
                              '请记住新密码，下一次跳转后需要重新登录。</div>'
@@ -5158,7 +5218,7 @@ setInterval(function(){
                 ids = [x.strip() for x in self._multi.get("uids", []) if x.strip().isdigit()]
                 action = p.get("action", "ban")
                 if not ids:
-                    return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                    return self.send(303, "", headers=[("Location", MSGBACK +
                                                        urllib.parse.quote("没有选中任何用户"))])
                 if action == "delete":
                     if user["uid"] != 1:
@@ -5187,7 +5247,7 @@ setInterval(function(){
                     msg = f"已封禁 {okn} 个用户"
                     if fail:
                         msg += "；跳过：" + "；".join(fail[:3])
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg))])
 
             if path == "/admin/bulk_delete":
@@ -5196,12 +5256,12 @@ setInterval(function(){
                 need = {"discussion": "discuss", "ticket": "ticket", "article": "solution",
                         "submission": "submit"}.get(kind)
                 if not need:
-                    return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                    return self.send(303, "", headers=[("Location", MSGBACK +
                                                        urllib.parse.quote("不支持的类型"))])
                 if not core.has_perm(user, need):
                     return self.send(403, page("403", "<div class='card'><h1>无权限</h1></div>", user))
                 if not ids:
-                    return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                    return self.send(303, "", headers=[("Location", MSGBACK +
                                                        urllib.parse.quote("没有选中任何条目"))])
                 okn, fail = core.bulk_delete(kind, [int(x) for x in ids],
                                              actor_uid=user["uid"], actor_name=user["username"])
@@ -5213,28 +5273,34 @@ setInterval(function(){
                 back = p.get("back", "") or "/manage"
                 if not back.startswith("/"):
                     back = "/manage"
-                sep = "&" if "?" in back else "?"
-                return self.send(303, "", headers=[("Location", back + sep + "msg=" +
-                                                   urllib.parse.quote(msg))])
+                if back == "/manage":    # 回管理面板时保留当前选项卡
+                    loc = MSGBACK + urllib.parse.quote(msg)
+                else:
+                    sep = "&" if "?" in back else "?"
+                    loc = back + sep + "msg=" + urllib.parse.quote(msg)
+                return self.send(303, "", headers=[("Location", loc)])
 
             if path == "/admin/delete_ticket":
                 ok, msg = core.delete_ticket(int(p.get("tid", 0)), actor_name=user["username"])
                 back = p.get("back", "") or "/tickets"
                 if not back.startswith("/"):
                     back = "/tickets"
-                sep = "&" if "?" in back else "?"
-                return self.send(303, "", headers=[("Location", back + sep + "msg=" +
-                                                   urllib.parse.quote(msg or "已删除工单"))])
+                if back == "/manage":
+                    loc = MSGBACK + urllib.parse.quote(msg or "已删除工单")
+                else:
+                    sep = "&" if "?" in back else "?"
+                    loc = back + sep + "msg=" + urllib.parse.quote(msg or "已删除工单")
+                return self.send(303, "", headers=[("Location", loc)])
 
             if path == "/admin/ip_ban":
                 ip, reason = p.get("ip", "").strip(), p.get("reason", "").strip()
                 ok, msg = core.ban_ip(ip, reason, by_uid=user["uid"])
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg))])
 
             if path == "/admin/ip_unban":
                 ok, msg = core.unban_ip(p.get("ip", "").strip())
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg))])
 
             if path == "/admin/mute_user":
@@ -5247,30 +5313,38 @@ setInterval(function(){
                 back = p.get("back", "") or "/manage"
                 if not back.startswith("/"):
                     back = "/manage"
-                sep = "&" if "?" in back else "?"
-                return self.send(303, "", headers=[("Location", back + sep + "msg=" +
-                                                   urllib.parse.quote(msg or ("已禁言" if ok else "操作失败")))])
+                body_msg = msg or ("已禁言" if ok else "操作失败")
+                if back == "/manage":
+                    loc = MSGBACK + urllib.parse.quote(body_msg)
+                else:
+                    sep = "&" if "?" in back else "?"
+                    loc = back + sep + "msg=" + urllib.parse.quote(body_msg)
+                return self.send(303, "", headers=[("Location", loc)])
 
             if path == "/admin/unmute_user":
                 ok, msg = core.unmute_user(int(p.get("uid", 0)), by_uid=user["uid"])
                 back = p.get("back", "") or "/manage"
                 if not back.startswith("/"):
                     back = "/manage"
-                sep = "&" if "?" in back else "?"
-                return self.send(303, "", headers=[("Location", back + sep + "msg=" +
-                                                   urllib.parse.quote(msg or "已解除禁言"))])
+                body_msg = msg or "已解除禁言"
+                if back == "/manage":
+                    loc = MSGBACK + urllib.parse.quote(body_msg)
+                else:
+                    sep = "&" if "?" in back else "?"
+                    loc = back + sep + "msg=" + urllib.parse.quote(body_msg)
+                return self.send(303, "", headers=[("Location", loc)])
 
             if path == "/admin/punish_user":
                 ok, msg = core.punish_user(int(p.get("uid", 0)), reason=p.get("reason", ""),
                                            credit_delta=p.get("delta", "20"),
                                            by_uid=user["uid"], by_name=user["username"])
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg or ("已处罚" if ok else "操作失败")))])
 
             if path == "/admin/unpunish_user":
                 ok, msg = core.unpunish_user(int(p.get("uid", 0)), by_uid=user["uid"],
                                              by_name=user["username"])
-                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote(msg or ("已撤销处罚" if ok else "操作失败")))])
 
             if path == "/admin/rejudge_one":
@@ -5285,12 +5359,12 @@ setInterval(function(){
                 else:
                     kind, target = p.get("kind", ""), p.get("target", "")
                 if kind not in ("problem", "contest") or not str(target).isdigit():
-                    return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                    return self.send(303, "", headers=[("Location", MSGBACK +
                                                        urllib.parse.quote("参数不合法"))])
                 label = ("题目" if kind == "problem" else "比赛") + " #" + str(target)
                 n, err = start_rejudge_job(kind, int(target), label)
                 msg = err or f"已启动批量重测：{label} 共 {n} 条提交"
-                return self.send(303, "", headers=[("Location", "/manage?msg=" + urllib.parse.quote(msg))])
+                return self.send(303, "", headers=[("Location", MSGBACK + urllib.parse.quote(msg))])
 
         # ===================== 普通用户：编辑/删除自己的比赛 =====================
         m = re.fullmatch(r"/contest/(\d+)/edit", path)
