@@ -2447,6 +2447,7 @@ ticketKind(document.getElementById('kindSel').value);
             items = [i for i in core.list_items(lid)
                      if i["title"] and core.can_see_row(user, i, "problem")]
             passed = core.user_ac_pids(user["uid"]) if user else set()
+            tried = (core.user_tried_pids(user["uid"]) - passed) if user else set()
             total = len(items)
             done, first_unsolved = 0, None
             for i in items:
@@ -2495,12 +2496,14 @@ ticketKind(document.getElementById('kindSel').value);
             else:
                 trs = ""
                 for idx, i in enumerate(items, 1):
-                    ok = i["problem_id"] in passed
-                    if user:
-                        mark = ('<span class="pv pv-ac nowrap" title="已通过">✓</span>' if ok
-                                else '<span class="pv pv-wa nowrap" title="尚未通过">✗</span>')
+                    pid_i = i["problem_id"]
+                    if pid_i in passed:
+                        mark = '<span class="pv pv-ac nowrap" title="已通过">✓</span>'
+                    elif pid_i in tried:
+                        mark = '<span class="pv pv-wa nowrap" title="提交过但未通过">✗</span>'
                     else:
-                        mark = '<span class="pv pv-none nowrap">–</span>'
+                        tt = ' title="未尝试"' if user else ""
+                        mark = f'<span class="pv pv-none nowrap"{tt}>–</span>'
                     rm = ""
                     if can_edit:
                         rm = (f'<td class="nowrap"><form class="inline" method="post" '
@@ -2528,7 +2531,7 @@ ticketKind(document.getElementById('kindSel').value);
 <p class="meta" style="margin-top:8px">要调整顺序，去 <a href="/list/{lid}/edit?tab=arrange">题目编排</a>。</p></div>"""
                 rm_th = "<th>操作</th>" if can_edit else ""
                 colspan = 7 if can_edit else 6
-                table = (f'<div class="card"><table><tr><th>通过</th><th>编号</th><th>题目</th>'
+                table = (f'<div class="card"><table><tr><th>状态</th><th>编号</th><th>题目</th>'
                          f'<th>难度</th><th>标签</th><th>备注</th>{rm_th}</tr>'
                          + (trs or f'<tr><td colspan="{colspan}">题单还是空的。</td></tr>')
                          + '</table></div>')
@@ -4137,8 +4140,11 @@ IP 来自 Cloudflare 隧道 → nginx 还原的真实地址；用户重新登录
             n_ct = c.execute("SELECT COUNT(*) FROM contests").fetchone()[0]
             n_disc = c.execute("SELECT COUNT(*) FROM discussions").fetchone()[0]
             n_art = c.execute("SELECT COUNT(*) FROM articles").fetchone()[0]
-            n_tk = c.execute("SELECT COUNT(*) FROM tickets "
-                             "WHERE COALESCE(status,'open') NOT IN ('closed','rejected')").fetchone()[0]
+            # 只数真正待处理的 open/processing；'done' 也是已完成，不能算待处理
+            tk_ph = ",".join("?" for _ in core.TICKET_OPEN_STATUSES)
+            n_tk = c.execute(
+                f"SELECT COUNT(*) FROM tickets WHERE COALESCE(status,'open') IN ({tk_ph})",
+                core.TICKET_OPEN_STATUSES).fetchone()[0]
             rules = """<div class="warnbox">删除题目会连带删除该题的所有提交记录与文件，且不可恢复；建议先拍快照。封禁（含注销）只打标记并清除该用户会话，<b>不删除任何信息</b>；非管理员看到的署名统一为「封禁用户」，UID 永久保留不复用，可随时解封恢复。
 <b>禁言</b>只是禁止其发布讨论与普通工单（仍可提交权限变更工单申请解除，且同时只能有一个处理中的工单），不影响浏览、提交与评测。
 <b>处罚</b>用于标记作弊者：用户名全站显示为棕名、扣除信用分（0~100）、咕值中的基础信用项归零，并记录与通知本人；可多次处罚叠加扣分，也可撤销（解除棕名、信用分恢复满分，历史记录保留）。超级管理员与管理员账号不可被处罚。拥有任一管理权限的用户全站署名显示为<span class="name-admin">紫名</span>。</div>"""
@@ -4158,7 +4164,7 @@ IP 来自 Cloudflare 隧道 → nginx 还原的真实地址；用户重新登录
             if solution_card:
                 panels.append(("articles", "专栏", solution_card))
             if ticket_card:
-                panels.append(("tickets", f"工单（{n_tk}）", ticket_card))
+                panels.append(("tickets", f"工单（{n_tk}）" if n_tk else "工单", ticket_card))
             if user_card:
                 panels.append(("users", "用户", user_card + punish_card))
             judge_html = rejudge_card + judge_card + (sandbox_card if is_super else "")

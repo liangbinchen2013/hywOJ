@@ -5210,6 +5210,22 @@ def user_ac_pids(uid):
     return {r["problem_id"] for r in rows}
 
 
+def user_tried_pids(uid):
+    """提交过但未通过的题号（用于题单列表区分「未尝试」与「提交未通过」）。
+
+    评测中的和主动取消的不算尝试过，避免把还没出结果的提交标成 ✗。
+    """
+    if not uid:
+        return set()
+    conn = db()
+    rows = conn.execute(
+        "SELECT DISTINCT problem_id FROM submissions "
+        "WHERE uid=? AND COALESCE(status,'') NOT IN ('AC','PENDING','CANCELLED')",
+        (uid,)).fetchall()
+    conn.close()
+    return {r["problem_id"] for r in rows}
+
+
 # ---------- 比赛期间题解保护 ----------
 def contest_solution_block(conn, pid, user=None, contest_id=0, now=None):
     """比赛模式（含进行中的 VP）下禁止查看题解。返回 (blocked, reason)。
