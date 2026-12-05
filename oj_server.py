@@ -3807,7 +3807,7 @@ document.getElementById('submitBtn').onclick=function(){
                            f'<input type="hidden" name="uid" value="{u["uid"]}">'
                            f'<button class="btn sm" type="submit">解封</button></form>')
                 elif u["is_admin"] or u["uid"] == 1:
-                    st, act = "正常", '<span class="meta">不可封禁/禁言/处罚</span>'
+                    st, act = "正常", '<span class="meta">不可封禁/禁言/处罚/改名/重置密码</span>'
                 else:
                     st = "普通用户" + (" · 有管理权限" if core.has_any_perm(dict(u)) else "")
                     act = ""
@@ -3852,9 +3852,9 @@ document.getElementById('submitBtn').onclick=function(){
                                 f'this.form.reason.value=r; return true;">处罚</button></form>')
                 chk = ('<td><input type="checkbox" form="bulkUsers" name="uids" value="%d"></td>' % u["uid"]
                        if not (u["is_admin"] or u["uid"] == 1) else "<td></td>")
-                # 账号维护：改名 / 重置密码（拥有「用户」权限即可，含管理员账号）
+                # 账号维护：改名 / 重置密码（拥有「用户」权限即可，但超级管理员 UID 1 不可动）
                 acct = ""
-                if P["user"]:
+                if P["user"] and u["uid"] != core.ADMIN_UID:
                     # 改名：点按钮弹窗输入新用户名（不占表格宽度），取消则不提交
                     acct += (f'<form class="inline" method="post" action="/admin/rename_user">'
                              f'<input type="hidden" name="uid" value="{u["uid"]}">'

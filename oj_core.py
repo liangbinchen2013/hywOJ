@@ -2877,6 +2877,8 @@ def admin_rename_user(uid, new_username, loose=True):
     loose=True（默认）时允许中文等任意字符（仅挡住路径/文件名危险字符）。
     """
     uid = int(uid or 0)
+    if uid == ADMIN_UID:
+        return False, "超级管理员账号不可改名"
     new_username, err = (validate_admin_username(new_username) if loose
                          else validate_username(new_username))
     if err:
@@ -2955,6 +2957,8 @@ def admin_rename_user(uid, new_username, loose=True):
 def admin_reset_password(uid, length=12):
     """管理员重置密码：生成随机串并返回（只显示这一次），同时踢掉该用户所有登录态。"""
     uid = int(uid or 0)
+    if uid == ADMIN_UID:
+        return False, "", "超级管理员账号不可重置密码，请在「设置」中自行修改"
     try:
         n = int(length or 12)
     except (TypeError, ValueError):
