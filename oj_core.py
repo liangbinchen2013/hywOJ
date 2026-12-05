@@ -3240,6 +3240,19 @@ def renumber_all():
 
 
 
+def mark_submissions_pending(sids):
+    """重测前把提交标成「评测中」，避免继续显示上一次的结果。"""
+    ids = [int(x) for x in sids if str(x).strip().isdigit()]
+    if not ids:
+        return 0
+    conn = db()
+    conn.executemany("UPDATE submissions SET status='PENDING' WHERE id=?", [(i,) for i in ids])
+    conn.commit()
+    n = conn.total_changes
+    conn.close()
+    return n
+
+
 def rejudge_one(sid):
     """用题目当前数据重测一条提交，返回 (ok, status, msg)"""
     conn = db()
@@ -3247,6 +3260,7 @@ def rejudge_one(sid):
     conn.close()
     if not s:
         return False, "", "提交记录不存在"
+    mark_submissions_pending([sid])
     code = read_submission_code(s)
     if code is None:
         return False, "", "源代码文件缺失"

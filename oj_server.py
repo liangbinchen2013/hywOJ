@@ -216,6 +216,8 @@ def start_rejudge_job(kind, target, label):
             return None, "已有重测任务在运行"
         JOB.update(running=True, total=len(sids), done=0, ok=0, failed=0,
                    label=label, errors=[], finished=False)
+    # 排队中的提交先显示「评测中」，不要继续挂旧结果
+    core.mark_submissions_pending(sids)
 
     def work():
         for sid in sids:
