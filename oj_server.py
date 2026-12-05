@@ -3659,8 +3659,24 @@ document.getElementById('submitBtn').onclick=function(){
                                 f'<button class="btn red sm" type="submit">处罚</button></form>')
                 chk = ('<td><input type="checkbox" form="bulkUsers" name="uids" value="%d"></td>' % u["uid"]
                        if not (u["is_admin"] or u["uid"] == 1) else "<td></td>")
+                # 账号维护：改名 / 重置密码（拥有「用户」权限即可，含管理员账号）
+                acct = ""
+                if P["user"]:
+                    acct += (f'<form class="inline" method="post" action="/admin/rename_user" '
+                             f'onsubmit="return confirm(\'把 UID {u["uid"]} 改名为输入的用户名？改名后需用新用户名登录。\')">'
+                             f'<input type="hidden" name="uid" value="{u["uid"]}">'
+                             f'<input name="username" placeholder="新用户名" required maxlength="24" '
+                             f'style="width:118px;display:inline-block;padding:4px 6px">'
+                             f'<button class="btn grey sm" type="submit">改名</button></form>')
+                    acct += (f'<form class="inline" method="post" action="/admin/reset_password" '
+                             f'onsubmit="return confirm(\'为 UID {u["uid"]} 生成随机新密码？该用户会被强制下线。\')">'
+                             f'<input type="hidden" name="uid" value="{u["uid"]}">'
+                             f'<select name="length" style="width:auto;display:inline-block;padding:4px 6px">'
+                             f'<option value="8">8 位</option><option value="12" selected>12 位</option>'
+                             f'<option value="16">16 位</option></select>'
+                             f'<button class="btn orange sm" type="submit">重置密码</button></form>')
                 user_rows += f"""<tr>{chk}<td>{u['uid']}</td><td>{self.shown(u)}</td><td>{esc(u['nickname'])}</td>
-<td>{st}{mute_tag}{cheat_tag}</td><td>{credit_html}</td><td class="meta">{u['created_at']}</td><td class="btnline">{act}</td></tr>"""
+<td>{st}{mute_tag}{cheat_tag}</td><td>{credit_html}</td><td class="meta">{u['created_at']}</td><td class="btnline">{acct}{act}</td></tr>"""
             rejudge_card = ""
             if P["submit"]:
                 rejudge_card = f"""<div class="card"><h2>批量重测</h2>
@@ -3675,6 +3691,8 @@ document.getElementById('submitBtn').onclick=function(){
             ct_card = (f"""<div class="card"><h2>比赛管理</h2><table><tr><th>ID</th><th>名称</th><th>举办者</th><th>域</th><th>操作</th></tr>
 {ct_rows or '<tr><td colspan="5">暂无比赛</td></tr>'}</table>{ct_pager}</div>""" if P["contest"] else "")
             user_card = (f"""<div class="card"><h2>用户管理</h2>
+<p class="meta">每行可直接「改名」（用户目录会一起改名，历史提交/专栏/讨论署名同步更新）或「重置密码」
+（生成随机串并在下一页显示一次，该用户会被强制下线，适合用户忘记密码时使用）。</p>
 <form id="bulkUsers" method="post" action="/admin/bulk_user" class="row" style="align-items:end;margin-bottom:10px"
   onsubmit="return confirm('对勾选的用户执行批量操作？「彻底删除」不可恢复。')">
 <div><label>批量操作</label><select name="action">
@@ -4983,6 +5001,7 @@ setInterval(function(){
                        "/admin/punish_user", "/admin/unpunish_user", "/admin/sandbox_test",
                        "/admin/sandbox_bench", "/admin/judge_pause", "/admin/judge_stop",
                        "/admin/bulk_user", "/admin/bulk_delete", "/admin/delete_ticket",
+                       "/admin/rename_user", "/admin/reset_password",
                        "/admin/ip_ban", "/admin/ip_unban")
         if path in ADMIN_POSTS:
             if self.need_login(user):
@@ -5000,6 +5019,7 @@ setInterval(function(){
                      "/admin/ip_unban": "SUPER",
                      "/admin/judge_pause": "submit", "/admin/judge_stop": "submit",
                      "/admin/bulk_user": None, "/admin/bulk_delete": None,
+                     "/admin/rename_user": "user", "/admin/reset_password": "user",
                      "/admin/delete_ticket": "ticket"}
             need = _NEED.get(path)
             if need == "SUPER":
@@ -5109,6 +5129,30 @@ setInterval(function(){
                 ok, msg = core.unban_user(int(p.get("uid", 0)))
                 return self.send(303, "", headers=[("Location", "/manage?msg=" +
                                                    urllib.parse.quote(msg or "已解封该用户"))])
+
+            if path == "/admin/rename_user":
+                ok, msg = core.admin_rename_user(int(p.get("uid", 0)), p.get("username", ""))
+                return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                                                   urllib.parse.quote(msg))])
+
+            if path == "/admin/reset_password":
+                ok, pwd, who = core.admin_reset_password(int(p.get("uid", 0)), p.get("length", "12"))
+                if not ok:
+                    return self.send(303, "", headers=[("Location", "/manage?msg=" +
+                                                       urllib.parse.quote(who))])
+                self_note = ('<div class="warnbox">你重置的是自己的密码，当前登录态已失效 —— '
+                             '请记住新密码，下一次跳转后需要重新登录。</div>'
+                             if user and int(p.get("uid", 0)) == user["uid"] else "")
+                body = f"""<div class="card" style="max-width:640px;margin:36px auto">
+<h1>密码已重置</h1>{self_note}
+<p>用户 <b>{esc(who)}</b>（UID {int(p.get("uid", 0))}）的新密码：</p>
+<p><code id="newPw" style="font-size:17px;letter-spacing:.5px;padding:6px 12px">{esc(pwd)}</code></p>
+<p class="meta">这条密码只显示这一次，请转告用户并让他尽快到「设置」里改掉；
+该用户在其他设备上的登录态已全部失效。</p>
+<div class="btnline"><button class="btn" type="button"
+ onclick="ojCopyText(document.getElementById('newPw').textContent, this)">复制密码</button>
+<a class="btn grey" href="/manage">返回管理面板</a></div></div>"""
+                return self.send(200, page("密码已重置", body, user, "manage"))
 
             if path == "/admin/bulk_user":
                 ids = [x.strip() for x in self._multi.get("uids", []) if x.strip().isdigit()]

@@ -2802,6 +2802,101 @@ def bulk_ban(uids, by_uid=None):
     return ok, fail
 
 
+def admin_rename_user(uid, new_username):
+    """管理员改名：改 users.username、所有反规范化列，并把用户目录一起改名。
+
+    用户目录名是 `<uid>_<username>`，里面有提交代码，所以必须和数据库同步改；
+    先改目录（失败就什么都不动），再改库（失败把目录改回去）。
+    """
+    uid = int(uid or 0)
+    new_username, err = validate_username(new_username)
+    if err:
+        return False, err
+    conn = db()
+    u = conn.execute("SELECT uid,username FROM users WHERE uid=?", (uid,)).fetchone()
+    if not u:
+        conn.close()
+        return False, "用户不存在"
+    old = u["username"]
+    if old == new_username:
+        conn.close()
+        return False, "新用户名与当前一致，没有改动"
+    if conn.execute("SELECT 1 FROM users WHERE username=? AND uid<>?",
+                    (new_username, uid)).fetchone():
+        conn.close()
+        return False, "用户名已被占用"
+    conn.close()
+
+    old_dir = USERS_DIR / f"{uid}_{old}"
+    new_dir = USERS_DIR / f"{uid}_{new_username}"
+    renamed = False
+    if old_dir.exists():
+        if new_dir.exists():
+            return False, f"目标目录已存在：{new_dir.name}（请先在服务器上处理）"
+        try:
+            old_dir.rename(new_dir)
+            renamed = True
+        except OSError as e:
+            return False, f"用户目录改名失败：{e}"
+
+    conn = db()
+    try:
+        conn.execute("UPDATE users SET username=? WHERE uid=?", (new_username, uid))
+        # 昵称如果还是「默认跟随用户名」（空或恰好等于旧名），一起改；用户自己起的昵称不动
+        conn.execute("UPDATE users SET nickname=? WHERE uid=? AND (nickname='' OR nickname=?)",
+                     (new_username, uid, old))
+        # 所有反规范化的「uid + 名字」列：submissions/discussions/articles/tickets 用 (uid, username)，
+        # hacks 用 (hacker_uid, hacker_name)，problem_lists 用 (owner_uid, owner_name)，
+        # notifications 用 (actor_uid, actor_name)。
+        pairs = (("uid", "username"), ("hacker_uid", "hacker_name"),
+                 ("owner_uid", "owner_name"), ("actor_uid", "actor_name"))
+        for (tbl,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+            if tbl.startswith("sqlite_"):
+                continue
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            for uid_col, name_col in pairs:
+                if uid_col in cols and name_col in cols:
+                    conn.execute(f"UPDATE {tbl} SET {name_col}=? WHERE {uid_col}=?",
+                                 (new_username, uid))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        conn.close()
+        if renamed:
+            try:
+                new_dir.rename(old_dir)
+            except OSError:
+                pass
+        return False, f"改名失败：{e}"
+    conn.close()
+    invalidate_banned_cache()
+    return True, f"已把 {old} 改名为 {new_username}"
+
+
+def admin_reset_password(uid, length=12):
+    """管理员重置密码：生成随机串并返回（只显示这一次），同时踢掉该用户所有登录态。"""
+    uid = int(uid or 0)
+    try:
+        n = int(length or 12)
+    except (TypeError, ValueError):
+        n = 12
+    n = max(8, min(32, n))
+    conn = db()
+    u = conn.execute("SELECT uid,username,is_admin FROM users WHERE uid=?", (uid,)).fetchone()
+    if not u:
+        conn.close()
+        return False, "", "用户不存在"
+    alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 去掉了 l/1/I/O/0，便于转述
+    pwd = "".join(secrets.choice(alphabet) for _ in range(n))
+    salt, hashed = hash_password(pwd)
+    conn.execute("UPDATE users SET salt=?,password_hash=? WHERE uid=?", (salt, hashed, uid))
+    conn.execute("DELETE FROM sessions WHERE uid=?", (uid,))
+    conn.commit()
+    conn.close()
+    return True, pwd, u["username"]
+
+
 def purge_user(uid):
     """彻底删除一个用户及其全部内容（专栏、讨论、回复、提交、工单、题单…）。
 
