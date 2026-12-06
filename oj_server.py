@@ -26,6 +26,10 @@ UPLOAD_TTL = 2 * 3600          # 未消费的分片临时文件保留时长（�
 UPLOAD_MAX_ACTIVE = 3          # 同一用户同时进行中的上传数上限
 _UPLOADS = {}                  # token -> {uid, path, total, got, chunks, ts}
 _UPLOAD_LOCK = threading.Lock()
+# 半屏 IDE /api/run 的每用户最小间隔（秒），防止把自测口子当成免费算力
+_RUN_LOCK = threading.Lock()
+_RUN_LAST = {}
+RUN_MIN_GAP = 1.0
 
 
 def upload_dir():
@@ -1114,6 +1118,19 @@ document.addEventListener('click',function(e){
   if(e.target.closest('.side')||e.target.closest('.menu-btn')) return;
   document.body.classList.remove('nav-open');
 });
+document.addEventListener('submit',function(e){
+  var f=e.target;
+  if(f&&f.dataset&&f.dataset.confirm&&!window.confirm(f.dataset.confirm)){e.preventDefault();}
+});
+document.addEventListener('click',function(e){
+  var b=e.target.closest('[data-rename-uid]');
+  if(!b||!b.form) return;
+  var v=window.prompt('把 UID '+b.dataset.renameUid+' 改名为（2~32 个字符，可用中文；不能含 / : * ? < > |）：',b.dataset.renameName||'');
+  if(v===null){e.preventDefault();return;}
+  v=v.trim();
+  if(!window.confirm('确认改名为 '+v+'？改后需用新用户名登录。')){e.preventDefault();return;}
+  if(b.form.username) b.form.username.value=v;
+});
 function __renderMath(){
   if(typeof renderMathInElement!=='function'){setTimeout(__renderMath,100);return;}
   document.querySelectorAll('.math-inline,.math-block').forEach(function(el){
@@ -1154,14 +1171,15 @@ class Handler(BaseHTTPRequestHandler):
         if not getattr(self, "_head_only", False):
             self.wfile.write(data)
 
-    def _drain(self, n, limit=16 * 1024 * 1024):
-        """把客户端还在发的 body 读掉一小段（不存内存），让它能正常读到我们的响应。
+    def _drain(self, n, limit=1024 * 1024, timeout=1.0):
+        """响应发出后，限时限量读掉残余 body，避免对端写一半被 RST、读不到响应。
 
-        不排空的话直接 close 会让浏览器/curl 只看到连接被重置。
-        最多排空 16MB，再大的就直接断开，避免被人用超大 body 拖死。
+        必须在 send() 之后调用：先回 413 再排空。预算 1MB / 1 秒封顶，
+        绝不按声明的 Content-Length 排空，否则超大 body 就能把工作线程挂死。
         """
         left = min(int(n), limit)
         try:
+            self.connection.settimeout(timeout)
             while left > 0:
                 chunk = self.rfile.read(min(65536, left))
                 if not chunk:
@@ -1185,7 +1203,6 @@ class Handler(BaseHTTPRequestHandler):
         limit = int(limit or MAX_UPLOAD_BYTES)
         mb = n / (1024.0 * 1024.0)
         lim_mb = limit / (1024.0 * 1024.0)
-        self._drain(n)
         self.close_connection = True
         self.send(413, page("请求内容过大", (
             f'<div class="err"><b>请求内容过大</b>：本次 {mb:.1f} MB，'
@@ -1197,6 +1214,11 @@ class Handler(BaseHTTPRequestHandler):
             '<p><a class="btn grey" href="javascript:history.back()">返回修改</a></p></div>'),
             self.current_user()),
             headers=[("Connection", "close")])
+        try:
+            self.wfile.flush()      # 先让对端读到 413，再排空残余 body
+        except Exception:
+            pass
+        self._drain(n)
         raise RequestTooLarge()
 
     def params(self):
@@ -1309,6 +1331,34 @@ class Handler(BaseHTTPRequestHandler):
         """是否来自公网穿透入口（nginx 注入专用头，外部无法伪造：8000 不对外）"""
         return PUBLIC_MODE and self.headers.get("X-Hywoj-Public") == "1"
 
+    def _limit_error(self, user, tl_ms, mem_bytes):
+        """普通用户编辑题目/测试点时的时限与空间上限（管理员不受限）。"""
+        if core.has_perm(user, "problem"):
+            return ""
+        if int(tl_ms) > 60000:
+            return "单测试点时限不得超过 60s"
+        if int(mem_bytes) > core.GB:
+            return "空间限制不得超过 1GiB"
+        return ""
+
+    def _cookie_header(self, token, clear=False):
+        """统一 Cookie 属性：HttpOnly + SameSite=Lax（HTTPS 时加 Secure）。"""
+        if clear:
+            return "oj_token=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+        secure = ""
+        proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+        cf = (self.headers.get("CF-Visitor") or "").replace(" ", "")
+        if proto == "https" or '"scheme":"https"' in cf:
+            secure = "; Secure"
+        return f"oj_token={token}; Path=/; HttpOnly; SameSite=Lax{secure}"
+
+    def _safe_back(self, back, default):
+        """只允许站内绝对路径，拒绝 //evil.example 这类协议相对 URL。"""
+        back = (back or "").strip()
+        if not back.startswith("/") or back.startswith("//") or "\\" in back:
+            return default
+        return back
+
     # ---------- 域（仅管理员可见）----------
     def domain_select(self, cur="public"):
         """域设置下拉。只在管理员界面调用，普通用户界面不出现任何域相关内容。"""
@@ -1402,8 +1452,8 @@ class Handler(BaseHTTPRequestHandler):
                 f'<p class="meta">仅对当前选中的赛制生效；未涉及的参数会保存但不会计分。</p>'
                 f'<div class="settings-grid">{"".join(parts)}</div>{chk}{rated_chk}{script}')
 
-    def rule_box(self, ct):
-        """比赛详情页的赛制说明条。"""
+    def rule_box(self, ct, user=None):
+        """比赛详情页的赛制说明条（隐藏题不参与满分统计，避免泄露题号/分值）。"""
         s = core.contest_settings(ct)
         r = s["rule"]
         extras = []
@@ -1418,7 +1468,17 @@ class Handler(BaseHTTPRequestHandler):
             extras.append(f"提交罚分 {s['cf_submit_penalty']} · 时间罚分 满分/{s['cf_time_penalty']} 每分钟 · 保底 {s['cf_min_ratio']}")
         if s["hack_enabled"]:
             extras.append(f"启用 Hack（成功 +{s['hack_success_score']} / 失误 -{s['hack_fail_penalty']}）")
-        totals = ", ".join(f"{pid} 题 {full} 分" for pid, full in s["scores"].items()) if r != "icpc" else ""
+        totals = ""
+        if r != "icpc" and s["scores"]:
+            conn = core.db()
+            parts = []
+            for pid, full in s["scores"].items():
+                row = conn.execute("SELECT domain,owner_uid FROM problems WHERE id=?",
+                                   (int(pid),)).fetchone()
+                if row and core.can_see_row(user, row, "problem"):
+                    parts.append(f"{pid} 题 {full} 分")
+            conn.close()
+            totals = ", ".join(parts)
         if totals:
             extras.append("满分：" + totals)
         more = (" · " + " · ".join(extras)) if extras else ""
@@ -1585,6 +1645,25 @@ class Handler(BaseHTTPRequestHandler):
         """列表里按行判断可见性（行需含 domain 与 owner_uid）。"""
         return core.can_see_row(user, row, perm)
 
+    def visible_posts(self, user, posts, c):
+        """过滤讨论列表里绑定隐藏题的帖子，避免标题/题号泄漏。"""
+        cache, out = {}, []
+        for p in posts:
+            if p["board"] != "problem":
+                out.append(p)
+                continue
+            pid = int(p["problem_id"] or 0)
+            if not pid:
+                out.append(p)
+                continue
+            if pid not in cache:
+                row = c.execute("SELECT domain,owner_uid FROM problems WHERE id=?",
+                                (pid,)).fetchone()
+                cache[pid] = bool(row and core.can_see_row(user, row, "problem"))
+            if cache[pid]:
+                out.append(p)
+        return out
+
     def do_GET(self):
         import traceback
         path = urllib.parse.urlparse(self.path).path
@@ -1616,6 +1695,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, page("访问受限",
                 '<div class="card"><h1>访问受限</h1>'
                 f'<p>你的 IP（<code>{esc(self.client_ip())}</code>）已被本站封禁。</p></div>', None))
+        # CSRF 纵深防御：浏览器跨站 POST 会带 Origin；与本站 Host 不一致直接拒绝。
+        # 配合 Cookie 的 SameSite=Lax，跨站表单无法携带登录态。
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            try:
+                origin_netloc = urllib.parse.urlparse(origin).netloc.lower()
+            except ValueError:
+                origin_netloc = ""
+            host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "")
+            host = host.split(",")[0].strip().lower()
+            if not origin_netloc or not host or origin_netloc != host:
+                return self.send(403, "跨站请求被拒绝", "text/plain; charset=utf-8")
         try:
             self.route_post(path)
         except RequestTooLarge:
@@ -1668,7 +1759,7 @@ class Handler(BaseHTTPRequestHandler):
                 f"""<div class="post-item"><span class="tag diff-1" style="color:#fff">公告</span>
 <a class="post-title" href="/discuss/{p['id']}">{esc(p['title'])}</a>
 <div class="meta">{esc(p['created_at'])}</div></div>""" for p in notices)
-            posts = core.list_posts(limit=10)
+            posts = self.visible_posts(user, core.list_posts(limit=10), c)
             items = ""
             for p in posts:
                 tag = (f'<a href="/problem/{p["problem_id"]}" class="tag">题目 #{p["problem_id"]}</a>'
@@ -1695,6 +1786,7 @@ class Handler(BaseHTTPRequestHandler):
                 pid_filter = ""
             posts = core.list_posts(board if board in ("academic", "problem", "notice") else None,
                                     pid_filter or None, limit=1000000)
+            posts = self.visible_posts(user, posts, c)
             posts, pager = self.paginate(posts)
             items = ""
             for p in posts:
@@ -1817,7 +1909,8 @@ class Handler(BaseHTTPRequestHandler):
             if token:
                 core.delete_session(token)
             conn.close()
-            return self.send(303, "", headers=[("Location", "/"), ("Set-Cookie", "oj_token=; Max-Age=0; Path=/")])
+            return self.send(303, "", headers=[("Location", "/"),
+                                               ("Set-Cookie", self._cookie_header("", clear=True))])
 
         # ===================== 通知 =====================
         if path == "/notifications":
@@ -2028,7 +2121,7 @@ class Handler(BaseHTTPRequestHandler):
             if user and (user["uid"] == a["uid"] or core.has_any_perm(user)):
                 tools = f"""<div class="btnline" style="margin-top:12px">
 <a class="btn blue sm" href="/article/{aid}/edit">编辑</a>
-<form class="inline" method="post" action="/article/{aid}/delete" onsubmit="return confirm('删除文章《{esc(a['title'])}》？')">
+<form class="inline" method="post" action="/article/{aid}/delete" data-confirm="删除文章《{esc(a['title'])}》？">
 <button class="btn red sm" type="submit">删除</button></form></div>"""
             body = f"""<div class="tabs"><a class="tab" href="/articles">专栏文章</a>
 <a class="tab" href="/articles?uid={a['uid']}">该作者的文章</a>{tools}</div>
@@ -2286,7 +2379,7 @@ ticketKind(document.getElementById('kindSel').value);
 
         # ===================== 题单 =====================
         if path == "/guzhi" or path.startswith("/guzhi?"):
-            core.refresh_all_guzhi()
+            core.refresh_all_guzhi_async()
             rows = core.guzhi_rank(100)
             trs = ""
             for i, r in enumerate(rows, 1):
@@ -2704,11 +2797,11 @@ ticketKind(document.getElementById('kindSel').value);
             for color, items in groups.items():
                 chips = ""
                 for t, used in items:
-                    confirm = "return confirm('删除标签「%s」？已有题目上的文字标记会保留。')" % esc(t["name"])
                     chips += (f'<div class="tag-item">'
                               f'<span class="tag-chip" style="background:{color}">{esc(t["name"])}</span>'
                               f'<span class="meta">{used} 道题</span>'
-                              f'<form class="inline" method="post" action="/tags/delete" onsubmit="{confirm}">'
+                              f'<form class="inline" method="post" action="/tags/delete" '
+                              f'data-confirm="删除标签「{esc(t["name"])}」？已有题目上的文字标记会保留。">'
                               f'<input type="hidden" name="id" value="{t["id"]}">'
                               '<button class="btn red sm" type="submit">删除</button></form></div>')
                 sections += (f'<div class="color-group"><div class="color-group-head">'
@@ -2996,7 +3089,7 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <label>测试数据压缩包（zip，内含 1.in/1.out、2.in/2.out… 成对文件，也支持 .ans）</label>
 <input type="file" name="datafile" accept=".zip" required>
 <div class="up-status meta" style="margin-top:6px"></div>
-<p class="meta" style="margin-top:6px">上限 {MAX_UPLOAD_MB} MB；超过 8 MB 会自动分片上传，公网（经 Cloudflare）也能传。
+<p class="meta" style="margin-top:6px">上限 {MAX_UPLOAD_MB} MB；超过 {CHUNK_SIZE // (1024 * 1024)} MB 会自动分片上传，公网（经 Cloudflare）也能传。
 单个文件 ≤ 512 MB、解压后总量 ≤ 2 GB。
 会删除现有全部正式测试点并替换为压缩包里的数据；样例不受影响（可在下方单独维护）。</p>
 <div style="margin-top:10px"><button class="btn blue" type="submit">上传并覆盖</button></div></form></div>
@@ -3232,8 +3325,23 @@ document.getElementById('submitBtn').onclick=function(btn){
                 conn.close()
                 return self.hidden_404(user, "比赛")
             ctrow = c.execute("SELECT * FROM contests WHERE id=?", (cid,)).fetchone()
-            rows = c.execute("""SELECT s.*,p.title FROM submissions s LEFT JOIN problems p ON s.problem_id=p.id
+            raw_rows = c.execute("""SELECT s.*,p.title FROM submissions s LEFT JOIN problems p ON s.problem_id=p.id
                 WHERE s.contest_id=? ORDER BY s.id DESC""", (cid,)).fetchall()
+            # 封榜后不展示封榜时刻之后的提交；隐藏题目的提交对看不到该题的人也不展示
+            mode, _note = core.contest_board_mode(ctrow, user)
+            freeze_at = str(core._rg(ctrow, "freeze_time", "") or "") if ctrow is not None else ""
+            seen_pid = {}
+            rows = []
+            for r in raw_rows:
+                pid = int(r["problem_id"] or 0)
+                if pid not in seen_pid:
+                    prow = c.execute("SELECT domain,owner_uid FROM problems WHERE id=?", (pid,)).fetchone()
+                    seen_pid[pid] = bool(prow and core.can_see_row(user, prow, "problem"))
+                if not seen_pid[pid]:
+                    continue
+                if mode == "frozen" and freeze_at and str(r["created_at"] or "") > freeze_at:
+                    continue
+                rows.append(r)
             rows, pager = self.paginate(rows)
             trs = ""
             for r in rows:
@@ -3242,7 +3350,7 @@ document.getElementById('submitBtn').onclick=function(btn){
 <td><a href="/problem/{r['problem_id']}">{esc(r['title'] or r['problem_id'])}</a></td>
 <td>{st_html}</td><td>{esc(score_txt)}</td><td class="meta">{r['created_at']}</td>
 <td><button class="btn grey sm" type="button" onclick="ojCopyUrl('/result/{r['id']}/code', this)">复制</button></td></tr>"""
-            head = (self.rule_box(ctrow) +
+            head = (self.rule_box(ctrow, user) +
                     ('<div class="warnbox">该赛制在比赛进行中不公开分数，赛后统一公布。</div>'
                      if ctrow is not None and not core.contest_score_visible(ctrow, user) else ''))
             body = f"""<h1>本赛提交记录</h1>{head}
@@ -3270,7 +3378,7 @@ document.getElementById('submitBtn').onclick=function(btn){
                 owner_tools = f"""<div class="btnline" style="margin-top:12px">
 <a class="btn blue sm" href="/contest/{cid}/edit">编辑比赛</a>
 <a class="btn orange sm" href="/contest/{cid}/submissions">本赛记录</a>
-<form class="inline" method="post" action="/contest/{cid}/delete" onsubmit="return confirm('删除比赛《{esc(ct['title'])}》？该操作不可恢复。')">
+<form class="inline" method="post" action="/contest/{cid}/delete" data-confirm="删除比赛《{esc(ct['title'])}》？该操作不可恢复。">
 <button class="btn red sm" type="submit">删除比赛</button></form></div>"""
             cs = core.contest_settings(ct)
             hack_on = bool(cs["hack_enabled"])
@@ -3292,7 +3400,7 @@ document.getElementById('submitBtn').onclick=function(btn){
 <a class="tab {'sel' if tab=='problems' else ''}" href="/contest/{cid}?tab=problems">题目列表</a>
 <a class="tab {'sel' if tab=='rank' else ''}" href="/contest/{cid}?tab=rank">排行榜</a>
 <a class="tab {'sel' if tab=='vp' else ''}" href="/contest/{cid}?tab=vp">VP</a>{hack_tab}</div>
-{self.rule_box(ct)}"""
+{self.rule_box(ct, user)}"""
             if tab == "problems":
                 rows_html = ""
                 show_full = cs["rule"] != "icpc"
@@ -3482,9 +3590,20 @@ document.getElementById('submitBtn').onclick=function(btn){
         if m:
             sid = int(m.group(1))
             s = c.execute("SELECT * FROM submissions WHERE id=?", (sid,)).fetchone()
-            conn.close()
             if not s or not self.visible(user, "problem", s["problem_id"]):
+                conn.close()
                 return self.send(404, "not found", "text/plain; charset=utf-8")
+            cid = int(core._rg(s, "contest_id", 0) or 0)
+            # OI / IOI 严格赛制：比赛进行中只有本人与管理员能看源码（结果页本来就隐藏详情）
+            if cid and (not user or (int(user["uid"]) != int(s["uid"])
+                                     and not core.has_perm(user, "contest"))):
+                ct = c.execute("SELECT * FROM contests WHERE id=?", (cid,)).fetchone()
+                if (ct and core.contest_phase(ct) != "ended"
+                        and core.contest_settings(ct)["rule"] in ("oi", "ioi_strict")):
+                    conn.close()
+                    return self.send(403, "比赛期间不能查看他人代码，赛后开放",
+                                     "text/plain; charset=utf-8")
+            conn.close()
             text = core.read_submission_code(s) or ""
             return self.send(200, text, "text/plain; charset=utf-8")
 
@@ -3759,7 +3878,7 @@ document.getElementById('submitBtn').onclick=function(btn){
 <div style="margin-top:6px"><button class="btn blue sm" type="button" onclick="addSample()">+ 添加样例</button></div>
 <label>测试数据压缩包（zip，内含 1.in/1.out 等成对文件）</label><input type="file" name="datafile" accept=".zip">
 <div class="up-status meta" style="margin-top:6px"></div>
-<p class="meta" style="margin-top:6px">上限 {MAX_UPLOAD_MB} MB；超过 8 MB 会自动分片上传，公网（经 Cloudflare 隧道）也能传。
+<p class="meta" style="margin-top:6px">上限 {MAX_UPLOAD_MB} MB；超过 {CHUNK_SIZE // (1024 * 1024)} MB 会自动分片上传，公网（经 Cloudflare 隧道）也能传。
 单个测试点文件 ≤ 512 MB、解压后总量 ≤ 2 GB。创建后仍可在「测试数据」页继续上传覆盖。默认时限 1s / 256MiB。普通用户：单题所有测试点总时限 ≤ 60s，单个测试点空间 ≤ 1GiB。单位以 1024 为基。</p>
 <div style="margin-top:14px"><button class="btn" type="submit">创建题目</button></div></form></div>"""
             else:
@@ -3848,7 +3967,7 @@ document.getElementById('submitBtn').onclick=function(btn){
             user_list, user_pager = self.paginate(
                 c.execute("SELECT * FROM users ORDER BY uid").fetchall(), key="upage")
             for u in user_list:
-                muted = bool(u["is_muted"])
+                muted = core.is_muted(dict(u))
                 cheater = bool(u["is_cheater"])
                 credit = int(u["credit"] if u["credit"] is not None else 100)
                 mute_tag = ""
@@ -3921,10 +4040,8 @@ document.getElementById('submitBtn').onclick=function(btn){
                              f'<input type="hidden" name="uid" value="{u["uid"]}">'
                              f'<input type="hidden" name="username" value="">'
                              f'<button class="btn grey sm" type="submit" '
-                             f'onclick="var v=prompt(\'把 UID {u["uid"]} 改名为（2~32 个字符，可用中文；不能含 / : * ? < > |）：\','
-                             f'\'{esc(u["username"])}\'); if(v===null){{return false;}} '
-                             f'this.form.username.value=v.trim(); '
-                             f'return confirm(\'确认改名为 \'+v.trim()+\'？改后需用新用户名登录。\');">改名</button></form>')
+                             f'data-rename-uid="{u["uid"]}" '
+                             f'data-rename-name="{esc(u["username"])}">改名</button></form>')
                     acct += (f'<form class="inline" method="post" action="/admin/reset_password" '
                              f'onsubmit="return confirm(\'为 UID {u["uid"]} 生成 12 位随机新密码？该用户会被强制下线。\')">'
                              f'<input type="hidden" name="uid" value="{u["uid"]}">'
@@ -4638,9 +4755,7 @@ setInterval(function(){
                                  f"/list/{lid}/edit?tab=basic&msg=" + urllib.parse.quote("基本信息已保存"))])
             if act == "delete":
                 core.delete_list(lid)
-                back = (p.get("back") or "/lists").strip()
-                if not back.startswith("/"):
-                    back = "/lists"
+                back = self._safe_back(p.get("back"), "/lists")
                 sep = "&" if "?" in back else "?"
                 return self.send(303, "", headers=[("Location", back + sep + "msg=" +
                                                    urllib.parse.quote("题单已删除"))])
@@ -4706,7 +4821,7 @@ setInterval(function(){
             token = core.create_session(user["uid"])
             return self.send(303, "", headers=[
                 ("Location", "/settings?msg=" + urllib.parse.quote("密码已修改，其它设备已强制下线")),
-                ("Set-Cookie", f"oj_token={token}; Path=/; HttpOnly")])
+                ("Set-Cookie", self._cookie_header(token))])
 
         # ===================== 题单加入 =====================
         m = re.fullmatch(r"/problem/(\d+)/add_to_list", path)
@@ -4917,6 +5032,14 @@ setInterval(function(){
                                            f"无法发布讨论。</div><div class='card'>"
                                            f"<a href='/tickets/new?kind=perm'>提交权限变更工单申请解除 →</a></div>", user))
             p = self.params()
+            if p.get("board", "") == "problem":
+                try:
+                    pid_check = int(p.get("problem_id", "0") or 0)
+                except (TypeError, ValueError):
+                    pid_check = 0
+                if pid_check <= 0 or not self.visible(user, "problem", pid_check):
+                    return self.send(404, page("404",
+                        "<div class='card'><h1>题目不存在或不可见</h1></div>", user))
             new_id, err = core.create_post(user["uid"], user["username"], p.get("board", ""),
                                            p.get("problem_id", "0"), p.get("title", ""), p.get("content", ""),
                                            is_admin=core.has_perm(user, "discuss"))
@@ -4966,7 +5089,8 @@ setInterval(function(){
                 return self.send(200, page("登录", "<div class='err'>用户名或密码错误</div><div class='card'><a href='/login'>返回登录</a></div>", None))
             core.record_login(u["uid"], self.client_ip(), self.headers.get("User-Agent", ""))
             token = core.create_session(u["uid"])
-            return self.send(303, "", headers=[("Location", "/"), ("Set-Cookie", f"oj_token={token}; Path=/; HttpOnly")])
+            return self.send(303, "", headers=[("Location", "/"),
+                                               ("Set-Cookie", self._cookie_header(token))])
 
         if path == "/register":
             p = self.params()
@@ -4975,12 +5099,22 @@ setInterval(function(){
                 return self.send(200, page("注册", f"<div class='err'>{esc(err)}</div><div class='card'><a href='/register'>返回注册</a></div>", None))
             core.record_login(uid, self.client_ip(), self.headers.get("User-Agent", ""))
             token = core.create_session(uid)
-            return self.send(303, "", headers=[("Location", "/"), ("Set-Cookie", f"oj_token={token}; Path=/; HttpOnly")])
+            return self.send(303, "", headers=[("Location", "/"),
+                                               ("Set-Cookie", self._cookie_header(token))])
 
         if path == "/api/run":
-            if self.is_public() and not user:
-                return self.send(403, json.dumps({"output": "公网模式需登录后自测"}),
+            # 自测口子一律要求登录，并按用户限速（以前匿名即可编译运行，等于免费算力/DoS 入口）
+            if not user:
+                return self.send(403, json.dumps({"output": "请登录后再使用自测"}, ensure_ascii=False),
                                  "application/json; charset=utf-8")
+            now_ts = time.time()
+            with _RUN_LOCK:
+                last_ts = _RUN_LAST.get(int(user["uid"]), 0.0)
+                if now_ts - last_ts < RUN_MIN_GAP:
+                    return self.send(429, json.dumps({"output": "自测过于频繁，请 1 秒后再试"},
+                                                     ensure_ascii=False),
+                                     "application/json; charset=utf-8")
+                _RUN_LAST[int(user["uid"])] = now_ts
             if core.judge_globally_paused():
                 return self.send(200, json.dumps({"output": "站点已暂停评测，请稍后再试"},
                                                  ensure_ascii=False),
@@ -5128,6 +5262,9 @@ setInterval(function(){
                   "background": p.get("background", "")}
             cfg = {"time_limit": int(p.get("time_limit", 1000) or 1000),
                    "memory_limit": int(float(p.get("memory_limit", 256) or 256) * core.MB)}
+            limit_err = self._limit_error(user, cfg["time_limit"], cfg["memory_limit"])
+            if limit_err:
+                return self.send(400, page("错误", f"<div class='err'>{esc(limit_err)}</div>", user))
             # 多组样例：整份替换（空行忽略），正式测试点一个不动（只按文件名平移序号）
             m_in = getattr(self, "_multi", {}).get("sample_in")
             m_out = getattr(self, "_multi", {}).get("sample_out")
@@ -5166,6 +5303,9 @@ setInterval(function(){
                 tl = p.get("time_limit") or old.get("time_limit", 1000)
                 ml = p.get("memory_limit")
                 ml = int(float(ml) * core.MB) if ml else old.get("memory_limit", 256 * core.MB)
+                limit_err = self._limit_error(user, int(tl), int(ml))
+                if limit_err:
+                    return self.send(400, page("错误", f"<div class='err'>{esc(limit_err)}</div>", user))
                 sc = p.get("score")
                 core.update_case(pid, idx,
                                  input_text=p.get("input"),
@@ -5399,9 +5539,7 @@ setInterval(function(){
                 if user["uid"] != 1:
                     return self.send(403, page("403", "<div class='card'><h1>无权限</h1><p>仅超级管理员可分配权限</p></div>", user))
             elif need is None:
-                kind_guess = "problem" if path == "/admin/set_domain" else None
-                if kind_guess and not core.has_perm(user, kind_guess):
-                    return self.send(403, page("403", "<div class='card'><h1>无权限</h1></div>", user))
+                pass   # set_domain / bulk_user / bulk_delete 在各自分支里按 kind/action 校验
             elif need and not core.has_perm(user, need):
                 return self.send(403, page("403", "<div class='card'><h1>无权限</h1></div>", user))
             p = self.params()
@@ -5551,6 +5689,8 @@ setInterval(function(){
                     if fail:
                         msg += "；跳过：" + "；".join(fail[:3])
                 elif action == "unban":
+                    if not core.has_perm(user, "user"):
+                        return self.send(403, page("403", "<div class='card'><h1>无权限</h1></div>", user))
                     okn = 0
                     for one in ids:
                         good, _ = core.unban_user(int(one))
@@ -5586,9 +5726,7 @@ setInterval(function(){
                 msg = f"已删除 {okn} 条{label}"
                 if fail:
                     msg += "；失败 " + str(len(fail)) + " 条"
-                back = p.get("back", "") or "/manage"
-                if not back.startswith("/"):
-                    back = "/manage"
+                back = self._safe_back(p.get("back"), "/manage")
                 if back == "/manage":    # 回管理面板时保留当前选项卡
                     loc = MSGBACK + urllib.parse.quote(msg)
                 else:
@@ -5598,9 +5736,7 @@ setInterval(function(){
 
             if path == "/admin/delete_ticket":
                 ok, msg = core.delete_ticket(int(p.get("tid", 0)), actor_name=user["username"])
-                back = p.get("back", "") or "/tickets"
-                if not back.startswith("/"):
-                    back = "/tickets"
+                back = self._safe_back(p.get("back"), "/tickets")
                 if back == "/manage":
                     loc = MSGBACK + urllib.parse.quote(msg or "已删除工单")
                 else:
@@ -5626,9 +5762,7 @@ setInterval(function(){
                     days = 0
                 ok, msg = core.mute_user(int(p.get("uid", 0)), days=days,
                                          reason=p.get("reason", ""), by_uid=user["uid"])
-                back = p.get("back", "") or "/manage"
-                if not back.startswith("/"):
-                    back = "/manage"
+                back = self._safe_back(p.get("back"), "/manage")
                 body_msg = msg or ("已禁言" if ok else "操作失败")
                 if back == "/manage":
                     loc = MSGBACK + urllib.parse.quote(body_msg)
@@ -5639,9 +5773,7 @@ setInterval(function(){
 
             if path == "/admin/unmute_user":
                 ok, msg = core.unmute_user(int(p.get("uid", 0)), by_uid=user["uid"])
-                back = p.get("back", "") or "/manage"
-                if not back.startswith("/"):
-                    back = "/manage"
+                back = self._safe_back(p.get("back"), "/manage")
                 body_msg = msg or "已解除禁言"
                 if back == "/manage":
                     loc = MSGBACK + urllib.parse.quote(body_msg)
@@ -5703,6 +5835,15 @@ setInterval(function(){
                       "start_time": p.get("start_time", ""),
                       "end_time": p.get("end_time", "")}
             fields.update(core.parse_contest_form(p))
+            if not core.has_perm(user, "contest"):
+                fields["rated"] = 0
+                fields["hack_enabled"] = 0
+            st_norm = core.normalize_contest_time_strict(fields.get("start_time", ""))
+            et_norm = core.normalize_contest_time_strict(fields.get("end_time", ""))
+            if not st_norm or not et_norm or st_norm >= et_norm:
+                return self.send(400, page("错误",
+                    "<div class='err'>比赛开始/结束时间不合法（需为 YYYY-MM-DD HH:MM:SS，且开始早于结束）</div>", user))
+            fields["start_time"], fields["end_time"] = st_norm, et_norm
             # 每题满分：按当前赛题顺序对齐写入 problem_scores（ICPC 不使用，值仍保留）
             conn2 = core.db()
             cur_ct = conn2.execute("SELECT problem_ids,problem_scores FROM contests WHERE id=?", (cid,)).fetchone()
@@ -5973,14 +6114,22 @@ setInterval(function(){
             conn = core.db()
             dom = core.normalize_domain(p.get("domain", "hidden")) if core.has_perm(user, "contest") else "hidden"
             rs = core.parse_contest_form(p)
+            # rated / Hack 属于竞赛关键开关，只有赛管可以设置；普通用户创建的比赛强制关闭
+            if not core.has_perm(user, "contest"):
+                rs["rated"] = 0
+                rs["hack_enabled"] = 0
+            st_norm = core.normalize_contest_time_strict(p.get("start_time", "2026-01-01 00:00:00"))
+            et_norm = core.normalize_contest_time_strict(p.get("end_time", "2099-12-31 23:59:59"))
+            if not st_norm or not et_norm or st_norm >= et_norm:
+                return self.send(400, page("错误",
+                    "<div class='err'>比赛开始/结束时间不合法（需为 YYYY-MM-DD HH:MM:SS，且开始早于结束）</div>", user))
             cur = conn.execute("""INSERT INTO contests
                 (owner_uid,title,description,start_time,end_time,problem_ids,domain,rule,
                  freeze_time,penalty_min,leduo_decay,leduo_floor,cf_submit_penalty,
                  cf_time_penalty,cf_min_ratio,hack_enabled,hack_success_score,hack_fail_penalty,rated)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (user["uid"], title, p.get("description", ""),
-                 core.normalize_contest_time(p.get("start_time", "2026-01-01 00:00:00")),
-                 core.normalize_contest_time(p.get("end_time", "2099-12-31 23:59:59")),
+                 st_norm, et_norm,
                  "", dom, rs["rule"],
                  rs["freeze_time"], rs["penalty_min"], rs["leduo_decay"], rs["leduo_floor"],
                  rs["cf_submit_penalty"], rs["cf_time_penalty"], rs["cf_min_ratio"],

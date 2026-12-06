@@ -44,6 +44,11 @@ CQQ_COMPILER = os.environ.get("HYWOJ_CQQ") or str(
 MB = 1024 * 1024
 GB = 1024 * MB
 
+# 文本字段长度上限（防止超大内容拖慢列表/备份/渲染）
+MAX_TITLE_LEN = 200
+MAX_BODY_LEN = 100_000
+MAX_ARTICLE_LEN = 500_000
+
 LANGS = {
     "cpp14": {"name": "C++14", "ext": "cpp"},
     "python3": {"name": "Python 3.13", "ext": "py"},
@@ -210,7 +215,8 @@ def init_db():
     CREATE TABLE IF NOT EXISTS sessions (
         token TEXT PRIMARY KEY,
         uid INTEGER NOT NULL,
-        created_at TEXT DEFAULT (datetime('now','localtime'))
+        created_at TEXT DEFAULT (datetime('now','localtime')),
+        expires_at TEXT DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS discussions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -413,6 +419,12 @@ def init_db():
     # 专栏域（公开/隐藏）
     if "domain" not in acols:
         c.execute("ALTER TABLE articles ADD COLUMN domain TEXT DEFAULT 'public'")
+    # 会话过期：旧库没有 expires_at 列，补上并让升级前的旧会话立即失效（安全优先）
+    scols = [r[1] for r in c.execute("PRAGMA table_info(sessions)").fetchall()]
+    if "expires_at" not in scols:
+        c.execute("ALTER TABLE sessions ADD COLUMN expires_at TEXT DEFAULT ''")
+    c.execute("UPDATE sessions SET expires_at=datetime('now','localtime','-1 minute') "
+              "WHERE COALESCE(expires_at,'')=''")
     # 旧专栏文章一次性视为「已通过审核」，避免改版后原有内容从专栏区消失
     audit_marker = DATA / ".articles_audit_migrated"
     if not audit_marker.exists():
@@ -421,9 +433,16 @@ def init_db():
             audit_marker.write_text("1", encoding="utf-8")
         except OSError:
             pass
-    # 题解审核状态：历史题解一律视为已通过，避免上线后旧题解被隐藏
-    c.execute("UPDATE articles SET audit_status='approved' WHERE category='solution' "
-              "AND (audit_status IS NULL OR audit_status='')")
+    # 题解审核状态：仅首次升级时把历史题解视为已通过；之后新题解默认 pending，
+    # 不能再把空状态持续洗成 approved（否则作者编辑一次就能绕过审核）。
+    sol_marker = DATA / ".solutions_audit_migrated"
+    if not sol_marker.exists():
+        c.execute("UPDATE articles SET audit_status='approved' WHERE category='solution' "
+                  "AND (audit_status IS NULL OR audit_status='')")
+        try:
+            sol_marker.write_text("1", encoding="utf-8")
+        except OSError:
+            pass
     c.execute("UPDATE tickets SET status='open' WHERE status IS NULL OR status=''")
     # 「用户管理」权限并入「工单管理」：旧 perm_user 用户自动获得 perm_ticket
     c.execute("UPDATE users SET perm_ticket=1 WHERE perm_user=1 AND perm_ticket=0")
@@ -478,12 +497,11 @@ def init_db():
 
 
 def align_sequences():
-    """把 AUTOINCREMENT 计数对齐到各表实际最大 ID。
+    """保证 AUTOINCREMENT 计数不低于各表实际最大 ID。
 
-    SQLite 的 sqlite_sequence 在 DELETE 后不会回退，导致清空测试数据后
-    新题目/新提交编号继续往上跳（例如 1,2,3 之后直接变成 9）。
-    每次启动时把残留计数下调到 MAX(id)，编号就始终连续。
-    只在残留值大于实际最大值时调整，不影响正常递增。
+    SQLite 的 sqlite_sequence 在 DELETE 后本来就不会回退；之前这里会在启动时把它
+    **下调**到 MAX(id)，导致删除最大编号后重启会复用旧 ID，历史链接/引用可能指向
+    新对象。现在只向上补齐、绝不下调（编号宁可跳号，也不复用）。
     """
     conn = sqlite3.connect(str(DB_PATH))
     c = conn.cursor()
@@ -495,7 +513,7 @@ def align_sequences():
                 # 封号/注销的 uid 永久占位，即使行被删也不回收
                 rv = c.execute("SELECT COALESCE(MAX(uid),0) FROM uid_reserved").fetchone()[0]
                 mx = max(mx, rv)
-            c.execute("UPDATE sqlite_sequence SET seq=? WHERE name=? AND seq>?", (mx, table, mx))
+            c.execute("UPDATE sqlite_sequence SET seq=? WHERE name=? AND seq<?", (mx, table, mx))
         except sqlite3.Error:
             pass
     conn.commit()
@@ -629,7 +647,8 @@ def get_user(uid):
 def create_session(uid):
     token = secrets.token_urlsafe(32)
     conn = db()
-    conn.execute("INSERT INTO sessions (token,uid) VALUES (?,?)", (token, uid))
+    conn.execute("INSERT INTO sessions (token,uid,expires_at) "
+                 "VALUES (?,?,datetime('now','localtime','+30 days'))", (token, uid))
     conn.commit()
     conn.close()
     return token
@@ -642,7 +661,8 @@ def get_session(token):
     r = conn.execute("""SELECT u.uid,u.username,u.nickname,u.is_admin,u.perm_problem,u.perm_contest,
         u.perm_discuss,u.perm_user,u.perm_submit,u.perm_ticket,u.perm_solution,
         u.is_muted,u.muted_at,u.mute_until,u.mute_reason,u.rating,u.rating_max FROM sessions s
-        JOIN users u ON s.uid=u.uid WHERE s.token=? AND u.is_banned=0""", (token,)).fetchone()
+        JOIN users u ON s.uid=u.uid WHERE s.token=? AND u.is_banned=0
+        AND s.expires_at >= datetime('now','localtime')""", (token,)).fetchone()
     conn.close()
     return dict(r) if r else None
 
@@ -2738,20 +2758,48 @@ def unban_user(uid):
 
 
 def delete_problem(pid):
-    """删除题目：数据库记录 + 文件夹 + 该题所有提交，并从比赛中移除该题"""
+    """删除题目：数据库记录 + 文件夹 + 该题所有提交，并从比赛中移除该题。
+
+    分值是按位置对齐的字符串，删除赛题时必须同步重建；文章/工单/讨论/题单里的
+    引用也要清理，避免删题后分值错位或 ID 复用导致串数据。
+    """
+    pid = int(pid)
+    pid_s = str(pid)
     conn = db()
     p = conn.execute("SELECT id,title,owner_uid FROM problems WHERE id=?", (pid,)).fetchone()
     if not p:
         conn.close()
         return False, "题目不存在"
     subs = conn.execute("SELECT id,uid,username FROM submissions WHERE problem_id=?", (pid,)).fetchall()
+    # Hack 记录引用了提交号与题号，必须在删除提交前清掉
+    conn.execute("DELETE FROM hacks WHERE problem_id=?", (pid,))
+    conn.execute("DELETE FROM hacks WHERE sid IN (SELECT id FROM submissions WHERE problem_id=?)", (pid,))
     conn.execute("DELETE FROM testcases WHERE problem_id=?", (pid,))
     conn.execute("DELETE FROM problems WHERE id=?", (pid,))
     conn.execute("DELETE FROM submissions WHERE problem_id=?", (pid,))
-    for ct in conn.execute("SELECT id,problem_ids FROM contests").fetchall():
-        ids = [x.strip() for x in ct["problem_ids"].split(",")
-               if x.strip() and x.strip() != str(pid)]
-        conn.execute("UPDATE contests SET problem_ids=? WHERE id=?", (",".join(ids), ct["id"]))
+    for ct in conn.execute("SELECT id,problem_ids,problem_scores FROM contests").fetchall():
+        ids = [x.strip() for x in str(ct["problem_ids"] or "").split(",") if x.strip()]
+        if pid_s not in ids:
+            continue
+        raw_scores = [x.strip() for x in str(ct["problem_scores"] or "").split(",")]
+        mp = {}
+        for i, one in enumerate(ids):
+            v = raw_scores[i] if i < len(raw_scores) else ""
+            try:
+                full = max(0, min(100000, int(float(v))))
+            except (TypeError, ValueError):
+                full = 100
+            mp[one] = full
+        new_ids = [x for x in ids if x != pid_s]
+        new_scores = ",".join(str(mp.get(x, 100)) for x in new_ids)
+        conn.execute("UPDATE contests SET problem_ids=?,problem_scores=? WHERE id=?",
+                     (",".join(new_ids), new_scores, ct["id"]))
+    # 悬空引用：内容保留，但不再指向已删除的题
+    conn.execute("UPDATE articles SET problem_id=0 WHERE problem_id=?", (pid,))
+    conn.execute("UPDATE tickets SET problem_id=0 WHERE problem_id=?", (pid,))
+    conn.execute("UPDATE discussions SET board='academic',problem_id=0 "
+                 "WHERE problem_id=? AND board='problem'", (pid,))
+    conn.execute("DELETE FROM problem_list_items WHERE problem_id=?", (pid,))
     conn.commit()
     conn.close()
     # 删除是不可恢复的，留一份审计记录：谁在什么时候删了什么题
@@ -3279,7 +3327,8 @@ def rejudge_one(sid):
     conn.close()
     if not s:
         return False, "", "提交记录不存在"
-    mark_submissions_pending([sid])
+    # 先确认「能测」再置 PENDING：缺源码/缺题目/没测试数据时保持原状态，
+    # 避免用户看到永久“评测中”。
     code = read_submission_code(s)
     if code is None:
         return False, "", "源代码文件缺失"
@@ -3288,8 +3337,21 @@ def rejudge_one(sid):
         return False, "", "题目数据不存在"
     cfg = got[2]
     cases = get_cases_for_judge(s["problem_id"], lazy=True)
-    result = judge(code, s["language"], cases, cfg.get("scoring", "average"),
-                   job={"sid": sid, "uid": s["uid"], "username": s["username"]})
+    if not cases:
+        return False, "", "题目没有测试数据，无法重测"
+    old = (s["status"], s["score"], s["runtime"], s["detail"])
+    mark_submissions_pending([sid])
+    try:
+        result = judge(code, s["language"], cases, cfg.get("scoring", "average"),
+                       job={"sid": sid, "uid": s["uid"], "username": s["username"]})
+    except Exception as e:
+        # 评测过程本身异常：恢复原状态，别把提交卡死在 PENDING
+        conn = db()
+        conn.execute("UPDATE submissions SET status=?,score=?,runtime=?,detail=? WHERE id=?",
+                     (old[0], old[1], old[2], old[3], sid))
+        conn.commit()
+        conn.close()
+        return False, "", "重测失败：%s" % e
     conn = db()
     conn.execute("UPDATE submissions SET status=?,score=?,runtime=?,detail=? WHERE id=?",
                  (result.status, result.score, result.runtime, result.detail, sid))
@@ -3847,6 +3909,10 @@ def create_post(uid, username, board, problem_id, title, content, is_admin=False
     title, content = (title or "").strip(), (content or "").strip()
     if not title or not content:
         return None, "标题和内容不能为空"
+    if len(title) > MAX_TITLE_LEN:
+        return None, "标题不能超过 %d 个字符" % MAX_TITLE_LEN
+    if len(content) > MAX_BODY_LEN:
+        return None, "正文不能超过 %d 个字符" % MAX_BODY_LEN
     conn = db()
     cur = conn.execute("""INSERT INTO discussions (uid,username,board,problem_id,title,content)
         VALUES (?,?,?,?,?,?)""", (uid, username, board, pid, title, content))
@@ -3895,6 +3961,8 @@ def add_reply(pid, uid, username, content):
     content = (content or "").strip()
     if not content:
         return False, "回复内容不能为空"
+    if len(content) > MAX_BODY_LEN:
+        return False, "回复不能超过 %d 个字符" % MAX_BODY_LEN
     conn = db()
     conn.execute("INSERT INTO discussion_replies (post_id,uid,username,content) VALUES (?,?,?,?)",
                  (pid, uid, username, content))
@@ -3943,11 +4011,16 @@ def create_article(uid, username, category, problem_id, title, content, domain="
     title, content = (title or "").strip(), (content or "").strip()
     if not title or not content:
         return None, "标题和内容不能为空"
+    if len(title) > MAX_TITLE_LEN:
+        return None, "标题不能超过 %d 个字符" % MAX_TITLE_LEN
+    if len(content) > MAX_ARTICLE_LEN:
+        return None, "正文不能超过 %d 个字符" % MAX_ARTICLE_LEN
     dom = normalize_domain(domain)
-    # 新文章一律「未审核」：不出现在专栏区，只能通过链接分享；审核通过后才推荐展示
+    # 题解默认「审核中」，不再把空状态当成已通过；其它专栏文章仍为未审核（仅链接可见）
     conn = db()
+    audit = "pending" if category == "solution" else ""
     cur = conn.execute("""INSERT INTO articles (uid,username,category,problem_id,title,content,audit_status,domain)
-        VALUES (?,?,?,?,?,?,'',?)""", (uid, username, category, pid, title, content, dom))
+        VALUES (?,?,?,?,?,?,?,?)""", (uid, username, category, pid, title, content, audit, dom))
     conn.commit()
     conn.close()
     aid = cur.lastrowid
@@ -3964,11 +4037,16 @@ def update_article(aid, category, problem_id, title, content, domain=None):
     title, content = (title or "").strip(), (content or "").strip()
     if not title or not content:
         return False, "标题和内容不能为空"
+    if len(title) > MAX_TITLE_LEN:
+        return False, "标题不能超过 %d 个字符" % MAX_TITLE_LEN
+    if len(content) > MAX_ARTICLE_LEN:
+        return False, "正文不能超过 %d 个字符" % MAX_ARTICLE_LEN
     conn = db()
-    # 内容改了就回到「未审核」：之前通过审核的也不再推荐展示，需要重新申请
-    conn.execute("""UPDATE articles SET category=?,problem_id=?,title=?,content=?,audit_status='',
+    # 内容改了就回到待审核：题解不再因为「空状态」被当成已通过
+    audit = "pending" if category == "solution" else ""
+    conn.execute("""UPDATE articles SET category=?,problem_id=?,title=?,content=?,audit_status=?,
         audit_uid=0,audit_note='',audited_at='',updated_at=datetime('now','localtime') WHERE id=?""",
-                 (category, pid, title, content, aid))
+                 (category, pid, title, content, audit, aid))
     if domain is not None:
         conn.execute("UPDATE articles SET domain=? WHERE id=?", (normalize_domain(domain), aid))
     conn.commit()
@@ -4048,7 +4126,7 @@ def list_solutions(pid, viewer=None):
     """某题已通过审核的题解，按人气（浏览量）降序。"""
     conn = db()
     rows = conn.execute("""SELECT * FROM articles WHERE category='solution' AND problem_id=?
-        AND (audit_status='approved' OR audit_status IS NULL OR audit_status='')
+        AND audit_status='approved'
         ORDER BY views DESC, id DESC""", (pid,)).fetchall()
     conn.close()
     out = [r for r in rows]
@@ -4086,6 +4164,10 @@ def audit_article(aid, status, reviewer, note=""):
     a = get_article(aid)
     if not a:
         return False, "文章不存在"
+    if int(reviewer.get("uid") or 0) == int(a["uid"]):
+        return False, "不能审核自己发布的文章，请由其他审核员处理"
+    if not has_perm(reviewer, "solution"):
+        return False, "缺少题解审核权限"
     conn = db()
     conn.execute("""UPDATE articles SET audit_status=?,audit_uid=?,audit_note=?,audited_at=?
         WHERE id=?""", (status, reviewer["uid"], (note or "").strip()[:500], _now_str(), aid))
@@ -4317,6 +4399,10 @@ def create_ticket(uid, username, kind, title, content, problem_id=0, contest_id=
     title, content = (title or "").strip(), (content or "").strip()
     if not title or not content:
         return None, "标题和内容不能为空"
+    if len(title) > MAX_TITLE_LEN:
+        return None, "标题不能超过 %d 个字符" % MAX_TITLE_LEN
+    if len(content) > MAX_BODY_LEN:
+        return None, "正文不能超过 %d 个字符" % MAX_BODY_LEN
     conn = db()
     u = conn.execute("SELECT is_muted,mute_until,is_admin FROM users WHERE uid=?", (uid,)).fetchone()
     conn.close()
@@ -4389,8 +4475,9 @@ def create_ticket(uid, username, kind, title, content, problem_id=0, contest_id=
                     actor_uid=uid, actor_name=username)
     # 通知工单管理员有新的待处理工单
     conn = db()
-    mgrs = conn.execute("SELECT uid FROM users WHERE perm_ticket=1 AND is_banned=0 AND uid!=?",
-                        (uid,)).fetchall()
+    mgrs = conn.execute("SELECT uid FROM users WHERE (perm_ticket=1 OR uid=? OR is_admin=1) "
+                        "AND is_banned=0 AND uid!=?",
+                        (ADMIN_UID, uid)).fetchall()
     conn.close()
     for m in mgrs:
         notify(m["uid"], "ticket", f"新工单 #{tid}：{title}",
@@ -4438,6 +4525,8 @@ def add_ticket_reply(tid, uid, username, content, is_admin=False):
     content = (content or "").strip()
     if not content:
         return False, "回复内容不能为空"
+    if len(content) > MAX_BODY_LEN:
+        return False, "回复不能超过 %d 个字符" % MAX_BODY_LEN
     conn = db()
     conn.execute("""INSERT INTO ticket_replies (ticket_id,uid,username,is_admin,content)
         VALUES (?,?,?,?,?)""", (tid, uid, username, 1 if is_admin else 0, content))
@@ -4485,6 +4574,10 @@ def approve_perm_ticket(tid, actor):
     t = get_ticket(tid)
     if not t or t["kind"] != "perm":
         return False, "工单不存在或不是权限变更工单"
+    if int(actor.get("uid") or 0) == int(t["uid"]):
+        return False, "不能审批自己提交的权限变更工单，请由其他管理员处理"
+    if (t["status"] or "") not in ("open", "processing"):
+        return False, "该工单已经处理完毕，不能重复审批"
     target = (t["perm_target"] or "").strip()
     action = (t["perm_action"] or "grant").strip()
     conn = db()
@@ -4508,6 +4601,10 @@ def approve_perm_ticket(tid, actor):
     elif target == "mute":
         return False, "「禁言状态」只能申请解除或本人自请禁言"
     elif target in dict(PERM_TARGETS):
+        # 授予/解除管理权限本身也需要资格：仅超级管理员或已拥有该项权限的人可操作，
+        # 避免「工单管理员」给自己或他人发任意权限。
+        if int(actor.get("uid") or 0) != 1 and not has_perm(actor, target):
+            return False, "你没有授予/解除该权限的资格"
         give = (action == "grant")
         cur = get_perms(t["uid"])
         cur[target] = give
@@ -4619,6 +4716,12 @@ def normalize_contest_time(s):
     """把表单里的时间统一成 YYYY-MM-DD HH:MM:SS，保证字符串比较可靠。"""
     d = _parse_dt(s)
     return d.strftime(_TFMT) if d else str(s or "").strip()
+
+
+def normalize_contest_time_strict(s):
+    """严格版：无法解析时返回 None（创建/编辑比赛时拒绝非法时间）。"""
+    d = _parse_dt(s)
+    return d.strftime(_TFMT) if d else None
 
 
 def contest_pids(ct):
@@ -5558,6 +5661,30 @@ def refresh_all_guzhi(max_age_seconds=3600):
     conn.commit()
     conn.close()
     _GUZHI_REFRESH_TS = time.time()
+
+
+_GUZHI_ASYNC_LOCK = threading.Lock()
+_GUZHI_ASYNC_STATE = {"running": False}
+
+
+def refresh_all_guzhi_async(max_age_seconds=3600):
+    """后台触发全站咕值重算，避免咕值榜首屏同步遍历全部用户。"""
+    if time.time() - _GUZHI_REFRESH_TS < max_age_seconds:
+        return False
+    with _GUZHI_ASYNC_LOCK:
+        if _GUZHI_ASYNC_STATE["running"]:
+            return False
+        _GUZHI_ASYNC_STATE["running"] = True
+
+    def _work():
+        try:
+            refresh_all_guzhi(max_age_seconds)
+        finally:
+            with _GUZHI_ASYNC_LOCK:
+                _GUZHI_ASYNC_STATE["running"] = False
+
+    threading.Thread(target=_work, daemon=True).start()
+    return True
 
 
 def guzhi_class(uid):
