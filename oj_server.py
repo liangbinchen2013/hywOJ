@@ -907,6 +907,127 @@ CHUNK_UPLOAD_JS = """<script>
 })();
 </script>"""
 
+# ===================== 管理面板 · 数据导入（快照包整体覆写） =====================
+IMPORT_CONFIRM_WORD = "覆盖导入"
+_IMPORT_JOBS = {}                 # job_id -> {state, text, pct, started, result}
+_IMPORT_JOBS_LOCK = threading.Lock()
+
+
+def import_job_snapshot(job_id):
+    with _IMPORT_JOBS_LOCK:
+        rec = _IMPORT_JOBS.get(str(job_id or ""))
+        if not rec:
+            return {"state": "unknown", "text": "任务不存在或服务器已重启", "pct": 0}
+        return {"state": rec["state"], "text": rec["text"], "pct": rec["pct"],
+                "result": rec.get("result")}
+
+
+def _import_counts_text(counts):
+    names = [("users", "用户"), ("problems", "题目"), ("submissions", "提交"),
+             ("problem_lists", "题单"), ("tickets", "工单"), ("discussions", "讨论"),
+             ("articles", "专栏"), ("contests", "比赛")]
+    parts = [f"{label} {counts[k]}" for k, label in names if isinstance(counts.get(k), int) and counts[k] >= 0]
+    return " · ".join(parts)
+
+
+def _run_import_job(job_id, zip_path):
+    """后台线程：解压校验并把 data/ 整体换掉。前端轮询 /admin/import_status 看进度。"""
+    def progress(pct, text):
+        with _IMPORT_JOBS_LOCK:
+            rec = _IMPORT_JOBS.get(job_id)
+            if rec:
+                rec["pct"] = max(0, min(99, int(pct)))
+                rec["text"] = text
+
+    state, msg, result = "error", "", None
+    try:
+        stats = core.import_data_package(zip_path, progress=progress)
+        counts = stats.get("counts") or {}
+        msg = (f"导入完成：解压 {stats['files']} 个文件（{stats['unzip_mb']:.0f} MB），"
+               f"已整体替换现有数据。{_import_counts_text(counts)}")
+        if stats.get("backup"):
+            msg += f"；旧数据备份在 {stats['backup']}（仅保留最近一份，确认无误后可手动删除）"
+        state, result = "done", stats
+    except Exception as e:
+        msg = f"导入失败：{e or e.__class__.__name__}（现有数据保持原样）"
+    finally:
+        core.IMPORT_FLAG.clear()
+        try:
+            os.unlink(str(zip_path))
+        except OSError:
+            pass
+    with _IMPORT_JOBS_LOCK:
+        rec = _IMPORT_JOBS.get(job_id)
+        if rec:
+            rec.update({"state": state, "text": msg, "pct": 100, "result": result})
+
+
+_IMPORT_CARD_BODY = """<div class="card"><h2>数据导入（整体覆写）</h2>
+<p class="meta">上传本站导出的数据快照包（<code>.zip</code>，内含 <code>data/oj.db</code>、
+<code>data/problems/</code>、<code>data/users/</code>）。服务器会先解压到临时目录并校验数据库，
+通过后把整个 <code>data/</code> 目录替换掉——数据库、题目与测试数据、用户目录一次到位。</p>
+<div class="rulebox" style="border-left:4px solid #c0392b">
+<b class="err">危险操作</b><b>：</b>导入成功后本站现有的账号、提交、题目、工单、题单等<b>全部按包内数据为准</b>，
+现有内容会被搬走并删除（只保留最近一份 <code>data_backup_*</code> 备份目录，确认无误后可手动删掉）。
+导入期间站点会短暂显示「正在导入数据」并拒绝其它操作。</div>
+<p class="meta">包内结构（与「导出数据」一致）：<code>data/oj.db</code> +
+<code>data/problems/&lt;id&gt;/…</code> + <code>data/users/&lt;uid&gt;_&lt;用户名&gt;/…</code>；
+也接受把 <code>oj.db</code>、<code>problems/</code>、<code>users/</code> 直接放在压缩包根目录。</p>
+<form method="post" action="/admin/import_data" enctype="multipart/form-data" data-big-upload
+      data-confirm="确定用包内数据整体覆写现有数据？现有账号与提交会被替换，旧数据只保留一份备份。">
+<label>数据快照包（.zip）</label>
+<input type="file" name="datafile" accept=".zip,application/zip" required>
+<label style="margin-top:10px">确认口令（请输入 <code>覆盖导入</code> 四个字）</label>
+<input name="confirm" required autocomplete="off" placeholder="覆盖导入">
+<div style="margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+<button class="btn red" type="submit">开始导入并覆写</button>
+<span class="up-status meta"></span></div>
+</form>
+<p class="meta" style="margin-top:6px">超过 4 MB 的包会自动分片上传（每片 4 MB、失败自动重试），
+总大小受 <code>HYWOJ_MAX_UPLOAD_MB</code> 限制（当前 __MAXMB__ MB）。</p>
+</div>"""
+
+_IMPORT_JOB_CARD = """<div class="card"><h2>导入进度</h2>
+<div id="importPhase" class="meta">准备中…</div>
+<div style="height:10px;background:#e6eef8;border-radius:6px;overflow:hidden;margin:10px 0">
+<div id="importBar" style="height:100%;width:0%;background:#2f6db5;transition:width .3s"></div></div>
+<div id="importOut"></div></div>
+<script>
+(function(){
+  var job = "__JOB__";
+  var bar = document.getElementById('importBar');
+  var ph = document.getElementById('importPhase');
+  var out = document.getElementById('importOut');
+  function done(ok, text){
+    bar.style.background = ok ? '#1f9d55' : '#c0392b';
+    out.innerHTML = (ok ? '<div class="flash">' : '<div class="err">') + text + '</div>';
+  }
+  function tick(){
+    fetch('/admin/import_status?job=' + encodeURIComponent(job), {credentials:'same-origin'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if (j.state === 'unknown') { ph.textContent = j.text; bar.style.background = '#94a3b8'; return; }
+        ph.textContent = j.text || '';
+        bar.style.width = (j.pct || 0) + '%';
+        if (j.state === 'done') { done(true, j.text); return; }
+        if (j.state === 'error') { done(false, j.text); return; }
+        setTimeout(tick, 1200);
+      })
+      .catch(function(){ setTimeout(tick, 2500); });
+  }
+  tick();
+})();
+</script>"""
+
+
+def import_card_html(job_id=""):
+    body = _IMPORT_CARD_BODY.replace("__MAXMB__", str(MAX_UPLOAD_MB))
+    job_id = str(job_id or "").strip()
+    if job_id:
+        body += _IMPORT_JOB_CARD.replace("__JOB__", esc(job_id))
+    return body
+
+
 CQQ_SCRIPT = """<script>
 /* 通用复制：优先 Clipboard API，失败退回 execCommand（http 内网也能用） */
 function ojCopyText(txt, btn){
@@ -1040,6 +1161,19 @@ def _right_rail(user):
         notice_card = ('<div class="rcard"><h4>最新公告</h4>'
                        '<a class="notice" href="/discuss/%s">%s</a></div>' % (nid, esc(ntitle)))
     return '<aside class="rail">' + user_card + stat_card + notice_card + '</aside>'
+
+
+# 导入期间的占位页：完全静态，不碰数据库（此刻 data/ 可能正被换掉）
+_IMPORT_WAIT_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="refresh" content="4"><title>正在导入数据 - hywOJ</title>
+<style>body{font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:#f6f9fd;
+color:#222;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+.box{background:#fff;border:1px solid #dbe6f5;border-radius:8px;padding:28px 32px;max-width:540px;
+box-shadow:0 2px 10px rgba(16,35,63,.06)}h1{margin:0 0 10px;font-size:20px;color:#10233f}
+p{margin:6px 0;color:#475569;font-size:14px;line-height:1.7}</style>
+</head><body><div class="box"><h1>正在导入数据…</h1>
+<p>服务器正在用上传的快照整体替换数据库、题目数据与用户目录，通常几十秒到一两分钟。</p>
+<p>本页每 4 秒自动刷新，完成后即可正常访问。</p></div></body></html>"""
 
 
 def page(title, body, user=None, active="", extra_head="", extra_script="", rail=False, body_class=""):
@@ -1566,6 +1700,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         import traceback
         path = urllib.parse.urlparse(self.path).path
+        if core.IMPORT_FLAG.is_set():
+            # 数据导入进行中：数据库/目录可能正被整体换掉，只放行进度查询与静态资源
+            if path == "/admin/import_status":
+                return self._json(import_job_snapshot(self._qget("job")))
+            if not path.startswith("/static/"):
+                return self._import_wait_page()
         if not path.startswith("/static/"):
             _auto_rating_tick()
         if not path.startswith("/static/") and core.ip_banned(self.client_ip()):
@@ -1589,6 +1729,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         import traceback
         path = urllib.parse.urlparse(self.path).path
+        if core.IMPORT_FLAG.is_set():
+            return self._import_wait_page()      # 导入期间不接受任何写操作
         _auto_rating_tick()
         if core.ip_banned(self.client_ip()):
             return self.send(403, page("访问受限",
@@ -1622,6 +1764,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ===================== GET 路由 =====================
     def route_get(self, path):
+        if path == "/admin/import_status":
+            # 导入进度：只读内存状态，不碰数据库（导入正把 data/ 换掉的瞬间也能用）
+            return self._json(import_job_snapshot(self._qget("job")))
         if path == "/admin/rejudge_status":
             user = self.current_user()
             if not core.has_any_perm(user):
@@ -4249,6 +4394,8 @@ IP 来自 Cloudflare 隧道 → nginx 还原的真实地址；用户重新登录
                 panels.append(("perms", "权限", perm_card))
             if ip_card:
                 panels.append(("security", "安全", ip_card))
+            if is_super:                    # 数据导入只对超管开放（整站覆写，风险最高）
+                panels.append(("import", "数据导入", import_card_html(self._qget("job"))))
 
             keys = [x[0] for x in panels]
             if tab_sel not in keys:
@@ -4279,7 +4426,8 @@ setInterval(function(){
 })();
 </script>"""
             conn.close()
-            return self.send(200, page("管理", body, user, "manage", extra_script=poll))
+            return self.send(200, page("管理", body, user, "manage",
+                                       extra_script=poll + (CHUNK_UPLOAD_JS if is_super else "")))
 
         conn.close()
         self.send(404, page("404", "<div class='card'><h1>页面不存在</h1></div>", user))
@@ -4498,6 +4646,63 @@ setInterval(function(){
     # ===================== POST 路由 =====================
     def route_post(self, path):
         user = self.current_user()
+
+        # ===================== 数据导入（仅超管）：上传快照包 → 后台整体覆写 data/ =====================
+        if path == "/admin/import_data":
+            if not user:
+                return self.send(403, page("请先登录",
+                    '<div class="card"><h1>请先登录</h1><p><a href="/login">去登录</a></p></div>', None))
+            if user["uid"] != 1:
+                return self.send(403, page("403",
+                    '<div class="card"><h1>无权限</h1><p>只有超级管理员可以导入数据。</p></div>', user))
+            p = self.params()
+            back = ('<div class="card"><a class="btn grey" href="/manage?tab=import">'
+                    '返回数据导入</a></div>')
+            if core.IMPORT_FLAG.is_set():
+                return self.send(409, page("正在导入",
+                    '<div class="err">已有一个导入任务在进行，请等它结束后再试。</div>' + back, user))
+            word = (p.get("confirm", "") or "").strip()
+            if word != IMPORT_CONFIRM_WORD:
+                return self.send(400, page("导入未开始",
+                    f'<div class="err">确认口令不正确：请输入「{IMPORT_CONFIRM_WORD}」四个字。</div>'
+                    + back, user))
+            src, err = None, ""
+            tok = (p.get("upload_token", "") or "").strip()
+            if tok:
+                # 大包走分片上传：文件已经在 run/uploads/<token>.part，直接拿来用（不读内存）
+                src, err = self._take_upload_file(tok, user["uid"])
+            else:
+                blob = (getattr(self, "_upload_files", None) or {}).get("datafile") or []
+                if not blob or not blob[0]:
+                    err = "请选择要导入的 .zip 数据快照包"
+                else:
+                    try:
+                        upload_dir().mkdir(parents=True, exist_ok=True)
+                        dest = upload_dir() / f"import_{secrets.token_urlsafe(10)}.zip"
+                        dest.write_bytes(blob[0])
+                        src = dest
+                    except OSError as e:
+                        err = f"服务器无法保存上传文件：{e}"
+            if not src:
+                return self.send(400, page("导入未开始",
+                    f'<div class="err">{esc(err or "上传内容无效")}</div>' + back, user))
+            now = time.time()
+            with _IMPORT_JOBS_LOCK:
+                for k in [k for k, v in _IMPORT_JOBS.items()
+                          if now - v.get("started", now) > 86400]:
+                    _IMPORT_JOBS.pop(k, None)
+                job_id = secrets.token_urlsafe(12)
+                _IMPORT_JOBS[job_id] = {"state": "running", "text": "准备中…", "pct": 0,
+                                        "started": now, "result": None}
+            core.IMPORT_FLAG.set()          # 立刻挡住其它请求，避免换库过程中读写半套数据
+            try:
+                if getattr(core, "_sandbox", None) is not None:
+                    core._sandbox.kill_jobs()       # 正在跑的评测先停掉（记为已中止）
+            except Exception:
+                pass
+            threading.Thread(target=_run_import_job, args=(job_id, Path(src)),
+                             daemon=True).start()
+            return self.send(303, "", headers=[("Location", f"/manage?tab=import&job={job_id}")])
 
         # ===================== 分片上传（大 zip 穿越 Cloudflare 单请求上限） =====================
         if path in ("/upload/begin", "/upload/chunk", "/upload/finish", "/upload/abort"):
@@ -6028,6 +6233,30 @@ setInterval(function(){
             except OSError:
                 pass
         return data, ""
+
+    def _take_upload_file(self, token, uid):
+        """取走分片上传拼好的文件，返回路径而不是 bytes。
+
+        数据快照包动辄几百 MB，读进内存会直接把进程撑爆；导入逻辑按文件流式解压。
+        """
+        token = str(token or "")
+        if not token:
+            return None, "缺少上传凭证"
+        with _UPLOAD_LOCK:
+            rec = _UPLOADS.get(token)
+            if not rec or rec["uid"] != uid:
+                return None, "上传凭证无效或已过期，请重新上传"
+            if rec["got"] != rec["total"]:
+                return None, f"上传未完成（{rec['got']}/{rec['total']} 字节），请重新上传"
+            _UPLOADS.pop(token, None)
+        path = Path(rec["path"])
+        if not path.is_file():
+            return None, "上传的临时文件已不存在，请重新上传"
+        return path, ""
+
+    def _import_wait_page(self):
+        return self.send(503, _IMPORT_WAIT_HTML,
+                         headers=[("Retry-After", "4"), ("Cache-Control", "no-store")])
 
     def _data_msg(self, pid, msg):
         """测试数据页的小提示：带 msg 跳回，由页面顶部的 flash 显示。"""
