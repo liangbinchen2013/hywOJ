@@ -129,7 +129,10 @@ python3 oj_sandbox.py     # 打印后端信息并跑一次自检
   ```bash
   python3 -m py_compile oj_server.py oj_core.py oj_sandbox.py ojweb/*.py ojcore/*.py
   python3 oj_sandbox.py          # 确认沙箱自检通过
+  python3 tests/verify_fixes.py  # 隔离实例回归（34/34），不读写真实 data/
   ```
+- 回归脚本会自动把当前源码复制到 `run/verify_env/`、用空库在 8124 端口启动实例，
+  结束后自动关闭；证据在 `run/verify_evidence/`。
 - 涉数据库结构变更请用**幂等迁移**（`CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info` + `ALTER TABLE`），  
   不要破坏已有数据。
 
