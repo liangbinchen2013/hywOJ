@@ -14,6 +14,10 @@ PORT = int(os.environ.get("HYWOJ_PORT", "8000"))
 # 否则会先被 nginx 拦成 413；用环境变量 HYWOJ_MAX_UPLOAD_MB 可按磁盘/内存调整。
 MAX_UPLOAD_MB = max(1, int(os.environ.get("HYWOJ_MAX_UPLOAD_MB", "512")))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+# 非上传类 POST 的请求体上限：在鉴权/解析之前就按 Content-Length 拒绝，
+# 避免未登录用户用超大 body 把服务内存打满（历史问题：/login 可被 512MB 打爆）。
+MAX_SMALL_BODY = 2 * 1024 * 1024          # 普通表单/提交代码
+MAX_LOGIN_BODY = 64 * 1024                # 登录/注册
 
 # 分片上传：浏览器把大 zip 切片后逐片 POST，单片远小于 Cloudflare Quick Tunnel 的
 # ~100MB 单请求上限，因此公网也能传超过 100MB 的数据包（总大小仍受 MAX_UPLOAD_MB 约束）。
@@ -1166,16 +1170,28 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    def _reject_too_large(self, n):
-        """请求体超过 MAX_UPLOAD_BYTES：不回 500，也不把 body 读进内存，直接给可读页面。"""
+    def _body_limit(self):
+        """按路由返回允许的请求体上限（在读取 body 之前判断）。"""
+        path = urllib.parse.urlparse(self.path).path
+        if path in ("/login", "/register"):
+            return MAX_LOGIN_BODY
+        if (path.startswith("/upload/") or path == "/create_problem"
+                or path.endswith("/data/upload")):
+            return MAX_UPLOAD_BYTES
+        return MAX_SMALL_BODY
+
+    def _reject_too_large(self, n, limit=None):
+        """请求体超过该路由上限：不回 500，也不把 body 读进内存，直接给可读页面。"""
+        limit = int(limit or MAX_UPLOAD_BYTES)
         mb = n / (1024.0 * 1024.0)
+        lim_mb = limit / (1024.0 * 1024.0)
         self._drain(n)
         self.close_connection = True
-        self.send(413, page("上传内容过大", (
-            f'<div class="err"><b>上传内容过大</b>：本次 {mb:.1f} MB，'
-            f'上限 {MAX_UPLOAD_MB} MB。</div>'
-            '<div class="card"><p class="meta">建议压缩测试数据后再上传；'
-            '单个测试点文件不要过大，能拆成多个测试点更好。'
+        self.send(413, page("请求内容过大", (
+            f'<div class="err"><b>请求内容过大</b>：本次 {mb:.1f} MB，'
+            f'上限 {lim_mb:.1f} MB。</div>'
+            '<div class="card"><p class="meta">普通表单与登录请求不支持超大 body；'
+            '测试数据请在题目数据页用上传功能，并压缩后再传。'
             '如果是自建服务，可以调大环境变量 <code>HYWOJ_MAX_UPLOAD_MB</code>，'
             '并把 nginx 的 <code>client_max_body_size</code> 设为不小于它的值。</p>'
             '<p><a class="btn grey" href="javascript:history.back()">返回修改</a></p></div>'),
@@ -1186,9 +1202,15 @@ class Handler(BaseHTTPRequestHandler):
     def params(self):
         ct = self.headers.get("Content-Type", "")
         if self.command == "POST":
-            n = int(self.headers.get("Content-Length", 0) or 0)
-            if n > MAX_UPLOAD_BYTES:
-                self._reject_too_large(n)
+            try:
+                n = int(self.headers.get("Content-Length", 0) or 0)
+            except (TypeError, ValueError):
+                n = 0
+            if n < 0:          # 非法负长度：不能落到 rfile.read(-1) 无界读取
+                n = 0
+            limit = self._body_limit()
+            if n > limit:
+                self._reject_too_large(n, limit)
         if self.command == "POST" and "multipart/form-data" in ct:
             body = self.rfile.read(n)
             m = re.search(r"boundary=(.+)", ct)

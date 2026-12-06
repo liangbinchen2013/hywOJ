@@ -909,13 +909,32 @@ def _sb_run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
             writable=False, cpu_seconds=15, job=None, phase="run", monitor=True):
     """统一执行入口：编译与运行都走沙箱。
 
-    沙箱可用（Linux + bubblewrap）时，命令在独立 namespace 里跑，看不到 OJ 数据、
-    没有网络、没有特权；沙箱不可用（Windows 开发机 / 未安装 bwrap）时退化为
-    原来的裸 subprocess，行为与旧版本一致，避免开发环境跑不起来。
+    安全默认是 fail-closed：沙箱不可用（Windows 开发机 / 未安装 bwrap / 模块缺失）
+    时**拒绝执行**，返回一个 126 的“沙箱不可用”结果，绝不退化为裸 subprocess。
+    只有本地开发机显式设置 HYWOJ_ALLOW_UNSANDBOXED=1 时才允许无沙箱运行（会有醒目的
+    启动日志），生产环境必须保持默认。
     返回对象带 `.anomalies`（沙箱异常列表），命中即应判 RE。
     """
+    enabled = bool(_sandbox is not None and getattr(_sandbox, "ENABLED", False))
+    allow_raw = bool(_sandbox is not None and getattr(_sandbox, "ALLOW_UNSANDBOXED", False))
+
+    if not enabled and not allow_raw:
+        class _Blocked:
+            returncode = 126
+            stdout = b""
+            stderr = (SB_ERR_PREFIX + "沙箱不可用，已拒绝评测（部署机请安装 bubblewrap；"
+                      "本地开发可临时设置 HYWOJ_ALLOW_UNSANDBOXED=1）").encode("utf-8")
+            anomalies = []
+            truncated = False
+            elapsed = 0.0
+            extra = {}
+            memory_peak = 0
+            memory_exceeded = False
+            cpu_ms = 0
+        return _Blocked()
+
     with _SB_SLOTS:          # 排队时间不算进运行时间（见 r.elapsed）
-        if _sandbox is not None:
+        if enabled:
             return _sandbox.run(cmd, workdir=workdir, stdin_data=stdin_data, timeout=timeout,
                                 mem_bytes=mem_bytes, writable=writable, cpu_seconds=cpu_seconds,
                                 job=job, phase=phase, monitor=monitor)
@@ -3764,7 +3783,7 @@ _UNSAFE_PATTERNS = {
          "网络/套接字调用"),
         (r"\b(?:ptrace|mount|umount|reboot|klogctl|unshare|setns|syscall|setuid|setgid|"
          r"chmod|chown|truncate)\s*\(", "系统调用"),
-        (r"\b(?:fopen|freopen|open64|creat|unlink|rename)\s*\(|\b(?:if|of)stream\b",
+        (r"\b(?:fopen|freopen|open64|creat|unlink|rename)\s*\(|\b(?:basic_)?(?:i|o)?fstream\b",
          "文件读写"),
         (r"\bremove\s*\(\s*\"", "删除文件"),
         (r"\b(?:open|openat|creat|mkdir|rmdir|symlink|link|clone|kill)\s*\(", "系统/文件调用"),
@@ -3781,7 +3800,7 @@ _UNSAFE_PATTERNS = {
          r"sys/mount|sys/reboot|sys/klog|sys/stat|fcntl|dirent|fstream|filesystem|"
          r"linux/[\w./+-]+|systemd/[\w./+-]+|dbus/[\w./+-]+)\.?h?\s*>", "系统/网络/文件头文件"),
         (r"\b(?:socket|connect|bind|listen|accept|sendto|recvfrom)\s*\(", "网络/套接字调用"),
-        (r"\b(?:fopen|freopen|creat|unlink|rename)\s*\(|\b(?:if|of)stream\b", "文件读写"),
+        (r"\b(?:fopen|freopen|creat|unlink|rename)\s*\(|\b(?:basic_)?(?:i|o)?fstream\b", "文件读写"),
         (r"\b(?:open|openat|mkdir|rmdir|symlink|link|clone|kill)\s*\(", "系统/文件调用"),
     ],
     "python3": [
@@ -3799,6 +3818,8 @@ _UNSAFE_PATTERNS = {
          "导入系统/文件模块"),
         (r"\b(?:eval|exec|compile|getattr|setattr|delattr|globals|locals|vars)\s*\(", "动态执行/反射"),
         (r"\bopen\s*\(", "文件读写（评测只支持标准输入输出）"),
+        (r"\bimport\s+io\b|\bfrom\s+io\s+import\b|\b_?io\s*\.|\bFileIO\b",
+         "文件读写（评测只支持标准输入输出）"),
         (r"\b__builtins__\b|\bsys\.modules\b", "访问内建/模块表"),
         (r"__(?:class|base|bases|mro|subclasses|globals|code|closure|dict)__", "访问 Python 内部对象"),
     ],
@@ -4992,25 +5013,37 @@ def contest_standings(conn, ct, user=None, now=None, force_full=False, vp_mode=F
 
 
 # ---------- Hack（参照 Codeforces）----------
-def run_on_input(code, lang, stdin_data, tl_ms=1000, mem_bytes=256 * MB):
-    """用给定输入运行一次提交，返回 (status, 输出/错误信息)。"""
+def run_on_input(code, lang, stdin_data, tl_ms=1000, mem_bytes=256 * MB, job=None):
+    """用给定输入运行一次提交，返回 (status, 输出/错误信息)。
+
+    与正式评测走同一个 _sb_run（bubblewrap + rlimit + seccomp 执行器）；
+    沙箱不可用时 _sb_run 会 fail-closed 拒绝执行，这里返回 RE/CE，绝不裸跑。
+    """
     safe, reason = check_code_safety(code, lang)
     if not safe:
         return "CE", reason
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     wd = Path(tempfile.mkdtemp(prefix="hack_", dir=str(RUN_DIR)))
     try:
-        ok, msg, run_cmd = compile_code(lang, code, wd)
+        ok, msg, run_cmd = compile_code(lang, code, wd, job=job)
         if not ok:
-            return "CE", str(msg).replace(str(wd) + os.sep, "").replace(str(wd), "")
+            text = str(msg).replace(str(wd) + os.sep, "").replace(str(wd), "")
+            return ("RE" if text.startswith(SB_ERR_PREFIX) else "CE"), text
         try:
-            r = subprocess.run(run_cmd, input=stdin_data.encode("utf-8", errors="replace"),
-                               capture_output=True, timeout=max(0.1, min(10.0, tl_ms / 1000.0)),
-                               cwd=str(wd), preexec_fn=_limits_preexec(mem_bytes))
+            wall = max(0.1, min(10.0, tl_ms / 1000.0))
+            r = _sb_run(run_cmd, workdir=wd,
+                        stdin_data=stdin_data.encode("utf-8", errors="replace"),
+                        timeout=wall, mem_bytes=mem_bytes,
+                        cpu_seconds=max(1, int(wall) + 2), job=job,
+                        phase="run", monitor=False)
         except subprocess.TimeoutExpired:
             return "TLE", ""
         except Exception as e:
             return "RE", str(e)
+        if getattr(r, "anomalies", None):
+            return "RE", _sandbox_reject(r.anomalies).detail
+        if getattr(r, "truncated", False):
+            return "OLE", ""
         if r.returncode != 0:
             return "RE", _decode_console(r.stderr)[:300]
         return "AC", _decode_console(r.stdout)
@@ -5130,10 +5163,16 @@ def perform_hack(conn, ct, hacker, sid, input_data, now=None):
         except (ValueError, TypeError, AttributeError):
             pass
 
-    js, jout = run_on_input(jury_code, jury["language"], data, tl, mem)
+    jury_job = {"sid": int(jury["id"]), "uid": int(jury["uid"]),
+                "username": jury["username"], "lang": jury["language"],
+                "kind": "hack-jury", "contest": cid}
+    target_job = {"sid": int(target["id"]), "uid": int(target["uid"]),
+                  "username": target["username"], "lang": target["language"],
+                  "kind": "hack-target", "contest": cid, "hacker_uid": hacker["uid"]}
+    js, jout = run_on_input(jury_code, jury["language"], data, tl, mem, job=jury_job)
     if js != "AC":
         return False, "invalid", "标准程序在该输入上运行失败（%s），请改用合法输入" % js, 0
-    ts, tout = run_on_input(target_code, target["language"], data, tl, mem)
+    ts, tout = run_on_input(target_code, target["language"], data, tl, mem, job=target_job)
     success = (ts != "AC") or (_norm(tout) != _norm(jout))
     if success:
         conn.execute("UPDATE submissions SET hacked=1 WHERE id=?", (sid,))

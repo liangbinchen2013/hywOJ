@@ -35,6 +35,11 @@ SIGSYS = getattr(signal, "SIGSYS", 31)
 # 沙箱是否真正可用（对外展示 / 自检用）
 ENABLED = bool(IS_LINUX and BWRAP)
 BACKEND = "bubblewrap" if ENABLED else ("none-posix" if IS_LINUX else "none-windows")
+# 安全默认：沙箱不可用时拒绝一切评测（fail-closed）。
+# 只有本地开发机在显式设置 HYWOJ_ALLOW_UNSANDBOXED=1 时才允许裸跑；
+# 生产环境永远不要设置这个变量。
+ALLOW_UNSANDBOXED = os.environ.get("HYWOJ_ALLOW_UNSANDBOXED", "0").strip().lower() in (
+    "1", "on", "yes", "true")
 
 # 容器内工作目录的挂载点
 BOX = "/box"
@@ -191,6 +196,7 @@ if RUNNER:
 
 def info():
     return {"enabled": ENABLED, "backend": BACKEND, "bwrap": BWRAP or "",
+            "allow_unsandboxed": ALLOW_UNSANDBOXED,
             "log": ANOMALY_LOG or "", "expected_procs": EXPECTED_PROCS,
             "runner": RUNNER or "", "side_channel": SIDE_CHANNEL,
             "output_cap_mb": OUTPUT_CAP // (1024 * 1024),
@@ -468,7 +474,11 @@ def wrap(cmd, workdir, writable=False, token=None, guard=False, extra_env=None):
 #
 # 同时读 /proc/<pid>/stat 的 utime+stime 累加 CPU 时间：**TLE 只看 CPU 时间**，
 # 这样多个容器并行评测（抢 CPU）时，wall time 被拖长也不会把正确程序误判成 TLE。
-MEM_INTERVAL = 0.015
+# 采样间隔默认 8ms（比旧版 15ms 更不容易漏掉内存峰值），可用环境变量调整。
+try:
+    MEM_INTERVAL = max(0.002, float(os.environ.get("HYWOJ_MEM_SAMPLE_MS", "8")) / 1000.0)
+except ValueError:
+    MEM_INTERVAL = 0.008
 
 
 def _hwm_kb(pid):
@@ -713,13 +723,9 @@ def run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
             watcher.join(0.3)
         if mem_guard is not None:
             mem_guard.join(0.3)
-        # 残留进程：容器退出后理应被内核回收，这里再兜底一次
-        leftover = [p for p in _tree(proc.pid) if p != proc.pid] if IS_LINUX else []
-        for p in leftover:
-            try:
-                os.kill(p, signal.SIGKILL)
-            except OSError:
-                pass
+        # 注意：proc 此时已经被 wait() 回收，/proc/<pid> 不再存在，不能再靠它找残留子进程。
+        # 容器内的 PID namespace 随进程退出由内核统一回收；真正的重启式清理在
+        # session_end() 里按工作目录扫描。这里不再做无效的“事后 _tree(proc.pid)”。
     elapsed = wall_end - start
     rc = proc.returncode
     err_text = (err or b"").decode("utf-8", "replace")
