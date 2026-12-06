@@ -45,10 +45,10 @@ bash deploy.sh          # 安装 g++ / python3 / bubblewrap，编译 ++C，自�
 python3 oj_server.py    # 默认监听 0.0.0.0:8000，可用 HYWOJ_PORT=9000 改端口
 ```
 
-题目数据 zip 默认单次上传上限 256 MB（`HYWOJ_MAX_UPLOAD_MB` 可调），zip 内单个文件 ≤ 256 MB、
-解压后总量 ≤ 1 GB。浏览器会把超过 8 MB 的包自动切成 8 MB 分片上传（`/upload/begin|chunk|finish`），
+题目数据 zip 默认单次上传上限 512 MB（`HYWOJ_MAX_UPLOAD_MB` 可调），zip 内单个文件 ≤ 512 MB、
+解压后总量 ≤ 2 GB。浏览器会把超过 4 MB 的包自动切成 4 MB 分片上传（`/upload/begin|chunk|finish`），
 所以即使前面挂了 nginx 或 Cloudflare 这类有单请求体积上限的网关，也能传上百 MB 的数据包；
-nginx 的 `client_max_body_size` 设成不小于 8m 即可正常分片。
+nginx 的 `client_max_body_size` 设成不小于 4m 即可正常分片。
 
 `deploy.sh` 也可以生成 systemd 单元，方便常驻：
 
@@ -63,8 +63,9 @@ sudo cp hywoj.service /etc/systemd/system/ && sudo systemctl enable --now hywoj
 start_oj.bat
 ```
 
-或直接 `python oj_server.py`。Windows 下没有 bubblewrap，评测会退化为直接运行  
-（仅建议用于本地开发，**不要**把这样的实例暴露到公网）。
+或直接 `python oj_server.py`。Windows 下没有 bubblewrap，默认会**拒绝评测**（fail-closed）；  
+`start_oj.bat` 会为本地开发设置 `HYWOJ_ALLOW_UNSANDBOXED=1` 临时允许无沙箱运行。  
+**不要把这样的实例暴露到公网**；生产 Linux 不要设置该变量。
 
 ### 首次登录
 
@@ -104,7 +105,8 @@ python3 oj_sandbox.py     # 打印后端信息并跑一次自检
   测量容器启动开销（实测 30~70ms/次）。
 
 管理面板底部也有「评测沙箱」卡片，可一键运行自检。若后端显示「未启用」，  
-说明系统缺少 bubblewrap（或不允许非 root 创建 user namespace），此时提交代码将直接运行。
+说明系统缺少 bubblewrap（或不允许非 root 创建 user namespace）；此时评测默认**直接拒绝**，
+不会再退化为无沙箱裸跑。只有显式设置 `HYWOJ_ALLOW_UNSANDBOXED=1`（仅限本地开发）才允许裸跑。
 
 ## 数据与备份
 
@@ -133,7 +135,9 @@ OJ 执行的是任意用户代码。请务必：
 
 - 在虚拟机 / 容器 / 独立主机上运行，不要放个人资料；
 - 生产环境只暴露反向代理端口（如 nginx → 127.0.0.1:8000），不要直接暴露 8000；
-- 保持 bubblewrap 可用，并定期 `apt upgrade`。
+- 保持 bubblewrap 可用，并定期 `apt upgrade`；
+- 生产环境**不要**设置 `HYWOJ_ALLOW_UNSANDBOXED`；沙箱缺失时评测会 fail-closed；
+- Hack、自测（`/api/run`）与正式评测都走同一个沙箱入口，不再有绕开沙箱的执行路径。
 
 ## License / 许可协议
 
