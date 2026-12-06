@@ -1764,7 +1764,9 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
                 return self.send(303, "", headers=[("Location", "/")])
             body = """<div class="card" style="max-width:440px;margin:40px auto"><h1>登录</h1>
-<form method="post" action="/login"><label>用户名</label><input name="username" required autofocus>
+<form method="post" action="/login"><label>用户名或 UID</label>
+<input name="username" required autofocus placeholder="用户名，或 UID（如 3 / UID 3）">
+<p class="meta" style="margin:-4px 0 10px">支持用户名与 UID 两种写法，忘记用户名时可直接用 UID 登录。</p>
 <label>密码</label><input name="password" type="password" required>
 <div style="margin-top:16px"><button class="btn" type="submit">登录</button>
 <a href="/register" class="btn grey">注册</a></div></form></div>"""
@@ -2585,12 +2587,28 @@ ticketKind(document.getElementById('kindSel').value);
             err = self.params().get("err", "")
             flash = (f'<div class="flash">{esc(msg)}</div>' if msg else
                      (f'<div class="err">{esc(err)}</div>' if err else ""))
+            can_rename, need_days, last_change = core.rename_cooldown(user["uid"])
+            if user["uid"] == core.ADMIN_UID:
+                rename_box = '<p class="meta" style="margin:0">超级管理员账号不可改名。</p>'
+            elif can_rename:
+                rename_box = """<form method="post" action="/settings/username">
+<label>新用户名</label><input name="username" required pattern="[A-Za-z0-9_.\\-]{2,24}" maxlength="24"
+  title="2~24 位，只能包含英文字母、数字、下划线、短横线、点">
+<p class="meta" style="margin:-4px 0 10px">2~24 位，只能含英文字母、数字、下划线、短横线、点；改名后 <b>30 天内不能再改</b>，昵称与历史署名会一起更新。</p>
+<label>当前密码</label><input type="password" name="password" required autocomplete="current-password">
+<div style="margin-top:12px"><button class="btn" type="submit">修改用户名</button></div></form>"""
+            else:
+                day = last_change[:10] if last_change else "最近"
+                rename_box = (f'<p class="err">你在 {esc(day)} 改过一次用户名，还需 <b>{need_days}</b> 天才能再次修改。</p>'
+                              '<p class="meta">如确有需要，可联系管理员强制改名：管理员不受 30 天限制，且不会让你退出登录。</p>')
             body = f"""<h1>账号设置</h1>{flash}
 <div class="detail-grid"><div class="detail-main">
 <div class="card"><h2>修改昵称</h2>
 <form method="post" action="/settings/profile">
 <label>昵称（留空则显示用户名）</label><input name="nickname" value="{esc(user.get('nickname') or '')}" maxlength="24">
 <div style="margin-top:12px"><button class="btn" type="submit">保存昵称</button></div></form></div>
+<div class="card"><h2>修改用户名</h2>
+<p class="meta" style="margin-top:0">当前用户名：<b>{esc(user['username'])}</b>（UID {user['uid']}）</p>{rename_box}</div>
 <div class="card"><h2>修改密码</h2>
 <form method="post" action="/settings/password">
 <label>当前密码</label><input type="password" name="old_password" required autocomplete="current-password">
@@ -3902,7 +3920,7 @@ document.getElementById('submitBtn').onclick=function(btn){
                              f'onclick="var v=prompt(\'把 UID {u["uid"]} 改名为（2~32 个字符，可用中文；不能含 / : * ? < > |）：\','
                              f'\'{esc(u["username"])}\'); if(v===null){{return false;}} '
                              f'this.form.username.value=v.trim(); '
-                             f'return confirm(\'确认改名为 \'+v.trim()+\'？改后需用新用户名登录。\');">改名</button></form>')
+                             f'return confirm(\'确认改名为 \'+v.trim()+\'？该账号会保持登录状态，下次可用新用户名或 UID 登录，且不受用户 30 天改名限制。\');">改名</button></form>')
                     acct += (f'<form class="inline" method="post" action="/admin/reset_password" '
                              f'onsubmit="return confirm(\'为 UID {u["uid"]} 生成 12 位随机新密码？该用户会被强制下线。\')">'
                              f'<input type="hidden" name="uid" value="{u["uid"]}">'
@@ -4669,6 +4687,16 @@ setInterval(function(){
             return self.send(303, "", headers=[("Location", f"/settings?{key}=" +
                                                urllib.parse.quote(msg))])
 
+        if path == "/settings/username":
+            if self.need_login(user):
+                return
+            p = self.params()
+            ok, msg = core.rename_self(user["uid"], p.get("username", "").strip(),
+                                       p.get("password", ""))
+            key = "msg" if ok else "err"
+            return self.send(303, "", headers=[("Location", f"/settings?{key}=" +
+                                               urllib.parse.quote(msg))])
+
         if path == "/settings/password":
             if self.need_login(user):
                 return
@@ -4941,7 +4969,7 @@ setInterval(function(){
             p = self.params()
             u = core.check_login(p.get("username", ""), p.get("password", ""))
             if not u:
-                return self.send(200, page("登录", "<div class='err'>用户名或密码错误</div><div class='card'><a href='/login'>返回登录</a></div>", None))
+                return self.send(200, page("登录", "<div class='err'>用户名 / UID 或密码错误</div><div class='card'><a href='/login'>返回登录</a></div>", None))
             core.record_login(u["uid"], self.client_ip(), self.headers.get("User-Agent", ""))
             token = core.create_session(u["uid"])
             return self.send(303, "", headers=[("Location", "/"), ("Set-Cookie", f"oj_token={token}; Path=/; HttpOnly")])
