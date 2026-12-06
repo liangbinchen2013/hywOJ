@@ -396,7 +396,8 @@ def init_db():
                      ("cheat_count", "INTEGER DEFAULT 0"),
                      ("last_ip", "TEXT DEFAULT ''"),            # 最后一次登录 IP（仅超管可见）
                      ("last_login_at", "TEXT DEFAULT ''"),      # 最后一次登录时间
-                     ("last_ua", "TEXT DEFAULT ''")]:           # 最后一次登录 UA（排障用）
+                     ("last_ua", "TEXT DEFAULT ''"),            # 最后一次登录 UA（排障用）
+                     ("username_changed_at", "TEXT DEFAULT ''")]:  # 上次「自助改名」时间（30 天冷却）
         if col not in ucols:
             c.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
     c.execute("UPDATE users SET credit=100 WHERE credit IS NULL")

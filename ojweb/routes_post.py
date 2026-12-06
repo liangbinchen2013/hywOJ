@@ -197,14 +197,22 @@ class PostRoutesMixin:
             return self.send(303, "", headers=[("Location", dest + sep + "msg=" +
                                                urllib.parse.quote("已从题单移除"))])
 
-        # ===================== 账号设置 POST =====================            return self.send(303, "", headers=[("Location", f"/list/{lid}")])
-
         # ===================== 账号设置 POST =====================
         if path == "/settings/profile":
             if self.need_login(user):
                 return
             ok, err = core.set_nickname(user["uid"], self.params().get("nickname", ""))
             msg = "昵称已保存" if ok else err
+            key = "msg" if ok else "err"
+            return self.send(303, "", headers=[("Location", f"/settings?{key}=" +
+                                               urllib.parse.quote(msg))])
+
+        if path == "/settings/username":
+            if self.need_login(user):
+                return
+            p = self.params()
+            ok, msg = core.rename_self(user["uid"], p.get("username", "").strip(),
+                                       p.get("password", ""))
             key = "msg" if ok else "err"
             return self.send(303, "", headers=[("Location", f"/settings?{key}=" +
                                                urllib.parse.quote(msg))])
@@ -489,7 +497,7 @@ class PostRoutesMixin:
             p = self.params()
             u = core.check_login(p.get("username", ""), p.get("password", ""))
             if not u:
-                return self.send(200, page("登录", "<div class='err'>用户名或密码错误</div><div class='card'><a href='/login'>返回登录</a></div>", None))
+                return self.send(200, page("登录", "<div class='err'>用户名 / UID 或密码错误</div><div class='card'><a href='/login'>返回登录</a></div>", None))
             core.record_login(u["uid"], self.client_ip(), self.headers.get("User-Agent", ""))
             token = core.create_session(u["uid"])
             return self.send(303, "", headers=[("Location", "/"),

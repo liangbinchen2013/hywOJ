@@ -587,6 +587,39 @@ save("V30_smoke.json", smoke_bad)
 record("V30", "GET smoke: %d main pages all 200" % len(smoke_urls),
        not smoke_bad, {"bad": smoke_bad[:5]})
 
+# ===================== V31 支持 UID 登录 =====================
+c_uid = Client()
+c_uid.post("/register", {"username": "uiduser", "password": "Passw0rd!x", "nickname": "uiduser"})
+uid_new = dbq("SELECT uid FROM users WHERE username='uiduser'")[0]["uid"]
+c_uid2 = Client()
+st_uid, _, _ = c_uid2.post("/login", {"username": "UID %d" % uid_new, "password": "Passw0rd!x"})
+home_uid, home_body, _ = c_uid2.get("/")
+c_bad = Client()
+st_bad, bad_body, _ = c_bad.post("/login", {"username": "UID %d" % uid_new, "password": "wrong-pass"})
+record("V31", "login by UID works and wrong password is rejected",
+       st_uid == 303 and "uiduser" in home_body and st_bad == 200 and "UID 或密码错误" in bad_body,
+       {"login": st_uid, "home": home_uid, "bad_login": st_bad})
+
+# ===================== V32 自助改名 30 天冷却 =====================
+c_ren = Client()
+c_ren.post("/register", {"username": "renuser", "password": "Passw0rd!x", "nickname": "renuser"})
+st_r1, _, _ = c_ren.post("/settings/username", {"username": "renuser2", "password": "Passw0rd!x"})
+name1 = dbq("SELECT username FROM users WHERE uid=(SELECT uid FROM users WHERE username='renuser2')")
+st_r2, _, _ = c_ren.post("/settings/username", {"username": "renuser3", "password": "Passw0rd!x"})
+name2 = dbq("SELECT username FROM users WHERE username IN ('renuser2','renuser3')")
+st_set, settings_page, _ = c_ren.get("/settings")
+c_relogin = Client()
+st_relogin, _, _ = c_relogin.post("/login", {"username": "renuser2", "password": "Passw0rd!x"})
+st_manage, manage_page, _ = admin.get("/manage?tab=users")
+cooldown_hint = ("还需" in settings_page) and ("30 天" in settings_page)
+admin_hint = ("不受用户 30 天改名限制" in manage_page)
+record("V32", "self rename once works, second rename blocked for 30 days",
+       st_r1 == 303 and len(name1) == 1 and st_r2 == 303 and [r["username"] for r in name2] == ["renuser2"]
+       and st_relogin == 303 and cooldown_hint,
+       {"first": st_r1, "second": st_r2, "relogin": st_relogin, "cooldown_hint": cooldown_hint})
+record("V32b", "admin rename confirm explains session/cooldown behavior", admin_hint,
+       {"http": st_manage, "hint": admin_hint})
+
 summary = {"total": len(RESULTS), "pass": sum(1 for r in RESULTS if r["ok"]),
            "fail": sum(1 for r in RESULTS if not r["ok"]), "results": RESULTS}
 save("results.json", summary)

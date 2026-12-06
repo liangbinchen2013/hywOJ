@@ -3,8 +3,10 @@
 
 由原 oj_core.py 按功能拆分；对外接口由 oj_core.py 统一再导出，行为不变。
 """
+import time
+
 from .common import *
-from .common import _now_str
+from .common import _now_str, _parse_dt
 from .contests import ensure_guzhi
 
 # ---------- 用户名 / 密码规则 ----------
@@ -80,9 +82,38 @@ def register_user(username, password, nickname=""):
     return uid, ""
 
 
+def uid_from_identifier(text):
+    """从「3」「uid 3」「UID:3」「#3」这类写法里取出 UID；取不出返回 0。
+
+    纯数字用户名优先按用户名匹配（见 check_login），这里只在用户名查不到时兜底。
+    """
+    s = (text or "").strip()
+    if not s:
+        return 0
+    t = s.lower()
+    for pre in ("uid", "u"):
+        if t.startswith(pre):
+            t = t[len(pre):].lstrip(" :#-")
+            break
+    if t.startswith("#"):
+        t = t[1:]
+    if not t.isdigit():
+        return 0
+    try:
+        return int(t)
+    except ValueError:
+        return 0
+
+
 def check_login(username, password):
+    """用户名或 UID + 密码登录。先按用户名精确匹配，查不到再当成 UID。"""
+    ident = (username or "").strip()
     conn = db()
-    u = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    u = conn.execute("SELECT * FROM users WHERE username=?", (ident,)).fetchone()
+    if not u:
+        uid = uid_from_identifier(ident)
+        if uid:
+            u = conn.execute("SELECT * FROM users WHERE uid=?", (uid,)).fetchone()
     conn.close()
     if u and verify_password(password, u["salt"], u["password_hash"]):
         if u["is_banned"]:
@@ -663,6 +694,61 @@ def set_nickname(uid, nickname):
     conn.commit()
     conn.close()
     return True, ""
+
+
+# ---------- 自助改名（30 天冷却；管理员改名不受限制）----------
+USERNAME_COOLDOWN_DAYS = 30
+
+
+def rename_cooldown(uid):
+    """返回 (现在能否自助改名, 还需等待的天数, 上次自助改名时间)。
+
+    只统计「用户自己改名」，管理员强制改名不会写入这个时间戳。
+    """
+    conn = db()
+    r = conn.execute("SELECT username_changed_at FROM users WHERE uid=?", (int(uid or 0),)).fetchone()
+    conn.close()
+    if not r:
+        return False, 0, ""
+    last = (r["username_changed_at"] or "").strip()
+    if not last:
+        return True, 0, ""
+    dt = _parse_dt(last)
+    if dt is None:
+        return True, 0, last
+    left = USERNAME_COOLDOWN_DAYS * 86400 - (time.time() - dt.timestamp())
+    if left <= 0:
+        return True, 0, last
+    return False, max(1, (int(left) + 86399) // 86400), last
+
+
+def rename_self(uid, new_username, password):
+    """用户自己改用户名：校验密码 + 30 天冷却，成功后记录时间戳。
+
+    账号目录与所有署名会一起改（复用 admin_rename_user），登录态不受影响。
+    """
+    uid = int(uid or 0)
+    if uid == ADMIN_UID:
+        return False, "超级管理员账号不可改名"
+    conn = db()
+    u = conn.execute("SELECT uid,username,salt,password_hash FROM users WHERE uid=?", (uid,)).fetchone()
+    conn.close()
+    if not u:
+        return False, "用户不存在"
+    if not verify_password(password or "", u["salt"], u["password_hash"]):
+        return False, "当前密码不正确"
+    can, days, last = rename_cooldown(uid)
+    if not can:
+        day = last[:10] if last else "最近"
+        return False, f"你在 {day} 改过一次用户名，{days} 天后才能再次修改（管理员强制改名不受此限制）"
+    ok, msg = admin_rename_user(uid, new_username, loose=False)
+    if not ok:
+        return False, msg
+    conn = db()
+    conn.execute("UPDATE users SET username_changed_at=? WHERE uid=?", (_now_str(), uid))
+    conn.commit()
+    conn.close()
+    return True, msg
 
 
 # ---------- 管理：封号 / 删除 / 重测 ----------

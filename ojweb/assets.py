@@ -1026,7 +1026,7 @@ document.addEventListener('click',function(e){
   var v=window.prompt('把 UID '+b.dataset.renameUid+' 改名为（2~32 个字符，可用中文；不能含 / : * ? < > |）：',b.dataset.renameName||'');
   if(v===null){e.preventDefault();return;}
   v=v.trim();
-  if(!window.confirm('确认改名为 '+v+'？改后需用新用户名登录。')){e.preventDefault();return;}
+  if(!window.confirm('确认改名为 '+v+'？该账号会保持登录状态，下次可用新用户名或 UID 登录，且不受用户 30 天改名限制。')){e.preventDefault();return;}
   if(b.form.username) b.form.username.value=v;
 });
 function __renderMath(){

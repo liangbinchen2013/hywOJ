@@ -147,7 +147,9 @@ class GetSiteRoutesMixin:
                 conn.close()
                 return self.send(303, "", headers=[("Location", "/")])
             body = """<div class="card" style="max-width:440px;margin:40px auto"><h1>登录</h1>
-<form method="post" action="/login"><label>用户名</label><input name="username" required autofocus>
+<form method="post" action="/login"><label>用户名或 UID</label>
+<input name="username" required autofocus placeholder="用户名，或 UID（如 3 / UID 3）">
+<p class="meta" style="margin:-4px 0 10px">支持用户名与 UID 两种写法，忘记用户名时可直接用 UID 登录。</p>
 <label>密码</label><input name="password" type="password" required>
 <div style="margin-top:16px"><button class="btn" type="submit">登录</button>
 <a href="/register" class="btn grey">注册</a></div></form></div>"""

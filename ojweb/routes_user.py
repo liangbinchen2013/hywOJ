@@ -30,12 +30,28 @@ class GetUserRoutesMixin:
             err = self.params().get("err", "")
             flash = (f'<div class="flash">{esc(msg)}</div>' if msg else
                      (f'<div class="err">{esc(err)}</div>' if err else ""))
+            can_rename, need_days, last_change = core.rename_cooldown(user["uid"])
+            if user["uid"] == core.ADMIN_UID:
+                rename_box = '<p class="meta" style="margin:0">超级管理员账号不可改名。</p>'
+            elif can_rename:
+                rename_box = """<form method="post" action="/settings/username">
+<label>新用户名</label><input name="username" required pattern="[A-Za-z0-9_.\\-]{2,24}" maxlength="24"
+  title="2~24 位，只能包含英文字母、数字、下划线、短横线、点">
+<p class="meta" style="margin:-4px 0 10px">2~24 位，只能含英文字母、数字、下划线、短横线、点；改名后 <b>30 天内不能再改</b>，昵称与历史署名会一起更新。</p>
+<label>当前密码</label><input type="password" name="password" required autocomplete="current-password">
+<div style="margin-top:12px"><button class="btn" type="submit">修改用户名</button></div></form>"""
+            else:
+                day = last_change[:10] if last_change else "最近"
+                rename_box = (f'<p class="err">你在 {esc(day)} 改过一次用户名，还需 <b>{need_days}</b> 天才能再次修改。</p>'
+                              '<p class="meta">如确有需要，可联系管理员强制改名：管理员不受 30 天限制，且不会让你退出登录。</p>')
             body = f"""<h1>账号设置</h1>{flash}
 <div class="detail-grid"><div class="detail-main">
 <div class="card"><h2>修改昵称</h2>
 <form method="post" action="/settings/profile">
 <label>昵称（留空则显示用户名）</label><input name="nickname" value="{esc(user.get('nickname') or '')}" maxlength="24">
 <div style="margin-top:12px"><button class="btn" type="submit">保存昵称</button></div></form></div>
+<div class="card"><h2>修改用户名</h2>
+<p class="meta" style="margin-top:0">当前用户名：<b>{esc(user['username'])}</b>（UID {user['uid']}）</p>{rename_box}</div>
 <div class="card"><h2>修改密码</h2>
 <form method="post" action="/settings/password">
 <label>当前密码</label><input type="password" name="old_password" required autocomplete="current-password">
