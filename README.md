@@ -119,11 +119,15 @@ python3 oj_sandbox.py     # 打印后端信息并跑一次自检
 ## 开发与 PR
 
 - 纯标准库，无依赖安装步骤；改完直接重启 `oj_server.py` 即可生效。
-- 页面与 CSS 都在 `oj_server.py` 里（`page()` / `CSS`），数据与评测逻辑在 `oj_core.py`，  
-  沙箱在 `oj_sandbox.py`。
+- 代码按功能拆成三个入口 + 两个包（`oj_server.py` / `oj_core.py` 仍是兼容入口，只做再导出）：
+  - `ojweb/`：Web 层。`state.py`（常量/上传）、`assets.py`（CSS/JS、`page()`）、
+    `base.py`（Handler 基类）、`helpers.py`、`routes_get.py`、`routes_post.py`、`uploads.py`；
+  - `ojcore/`：数据与评测。`common.py`（数据库/权限/通知）、`users.py`、`problems.py`、
+    `judge.py`、`content.py`（讨论/文章/工单/题单）、`contests.py`（赛制/Hack/Rating）、`admin.py`；
+  - `oj_sandbox.py`：bubblewrap 沙箱；编译工具链在 `toolchain/`。
 - 提交 PR 前请：
   ```bash
-  python3 -m py_compile oj_server.py oj_core.py oj_sandbox.py
+  python3 -m py_compile oj_server.py oj_core.py oj_sandbox.py ojweb/*.py ojcore/*.py
   python3 oj_sandbox.py          # 确认沙箱自检通过
   ```
 - 涉数据库结构变更请用**幂等迁移**（`CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info` + `ALTER TABLE`），  
