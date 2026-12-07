@@ -15,6 +15,7 @@ from .state import *
 from .assets import *
 from .assets import _first_diff
 from .jobs import *
+from .dataimport import import_card_html
 
 
 
@@ -562,6 +563,8 @@ IP 来自 Cloudflare 隧道 → nginx 还原的真实地址；用户重新登录
                 panels.append(("perms", "权限", perm_card))
             if ip_card:
                 panels.append(("security", "安全", ip_card))
+            if is_super:                    # 数据导入只对超管开放（整站覆写，风险最高）
+                panels.append(("import", "数据导入", import_card_html(self._qget("job"))))
 
             keys = [x[0] for x in panels]
             if tab_sel not in keys:
@@ -592,5 +595,6 @@ setInterval(function(){
 })();
 </script>"""
             conn.close()
-            return self.send(200, page("管理", body, user, "manage", extra_script=poll))
+            return self.send(200, page("管理", body, user, "manage",
+                                       extra_script=poll + (CHUNK_UPLOAD_JS if is_super else "")))
         return False

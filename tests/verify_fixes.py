@@ -620,6 +620,27 @@ record("V32", "self rename once works, second rename blocked for 30 days",
 record("V32b", "admin rename confirm explains session/cooldown behavior", admin_hint,
        {"http": st_manage, "hint": admin_hint})
 
+# ===================== V33 数据导入（upstream 功能）：超管专属 + 口令 + zip 路径防护 =====================
+st_imp, imp_page, _ = admin.get("/manage?tab=import")
+imp_ui = ("数据导入" in imp_page) and ('action="/admin/import_data"' in imp_page)
+st_anon_imp, _, _ = anon.post("/admin/import_data", {"confirm": "覆盖导入"})
+st_u1_imp, _, _ = u1.post("/admin/import_data", {"confirm": "覆盖导入"})
+st_bad_word, _, _ = admin.post("/admin/import_data", {"confirm": "wrong"})
+traversal_ok = (core_root._import_relname("../evil") is None
+                and core_root._import_relname("C:/Windows/x") is None
+                and core_root._import_relname("/etc/passwd") is None
+                and core_root._import_relname("data/oj.db") == "data/oj.db")
+missing_zip_rejected = False
+try:
+    core_root._import_members([])
+except ValueError:
+    missing_zip_rejected = True
+record("V33", "data-import UI is super-admin only; confirm word and zip paths guarded",
+       st_imp == 200 and imp_ui and st_anon_imp == 403 and st_u1_imp == 403
+       and st_bad_word == 400 and traversal_ok and missing_zip_rejected,
+       {"ui": st_imp, "anon": st_anon_imp, "normal": st_u1_imp, "bad_word": st_bad_word,
+        "traversal": traversal_ok, "missing_zip": missing_zip_rejected})
+
 summary = {"total": len(RESULTS), "pass": sum(1 for r in RESULTS if r["ok"]),
            "fail": sum(1 for r in RESULTS if not r["ok"]), "results": RESULTS}
 save("results.json", summary)

@@ -15,6 +15,7 @@ from .state import *
 from .assets import *
 from .jobs import *
 from .state import _UPLOADS, _UPLOAD_LOCK, _RUN_LOCK, _RUN_LAST
+from .dataimport import IMPORT_CONFIRM_WORD, _IMPORT_JOBS, _IMPORT_JOBS_LOCK, _run_import_job
 
 
 
@@ -22,6 +23,62 @@ class PostRoutesMixin:
     # ===================== POST 路由 =====================
     def route_post(self, path):
         user = self.current_user()
+
+        # ===================== 数据导入（仅超管）：上传快照包 → 后台整体覆写 data/ =====================
+        if path == "/admin/import_data":
+            if not user:
+                return self.send(403, page("请先登录",
+                    '<div class="card"><h1>请先登录</h1><p><a href="/login">去登录</a></p></div>', None))
+            if user["uid"] != 1:
+                return self.send(403, page("403",
+                    '<div class="card"><h1>无权限</h1><p>只有超级管理员可以导入数据。</p></div>', user))
+            p = self.params()
+            back = ('<div class="card"><a class="btn grey" href="/manage?tab=import">'
+                    '返回数据导入</a></div>')
+            if core.IMPORT_FLAG.is_set():
+                return self.send(409, page("正在导入",
+                    '<div class="err">已有一个导入任务在进行，请等它结束后再试。</div>' + back, user))
+            word = (p.get("confirm", "") or "").strip()
+            if word != IMPORT_CONFIRM_WORD:
+                return self.send(400, page("导入未开始",
+                    f'<div class="err">确认口令不正确：请输入「{IMPORT_CONFIRM_WORD}」四个字。</div>'
+                    + back, user))
+            src, err = None, ""
+            tok = (p.get("upload_token", "") or "").strip()
+            if tok:
+                # 大包走分片上传：文件已经在 run/uploads/<token>.part，直接拿来用（不读内存）
+                src, err = self._take_upload_file(tok, user["uid"])
+            else:
+                blob = (getattr(self, "_upload_files", None) or {}).get("datafile") or []
+                if not blob or not blob[0]:
+                    err = "请选择要导入的 .zip 数据快照包"
+                else:
+                    try:
+                        upload_dir().mkdir(parents=True, exist_ok=True)
+                        dest = upload_dir() / f"import_{secrets.token_urlsafe(10)}.zip"
+                        dest.write_bytes(blob[0])
+                        src = dest
+                    except OSError as e:
+                        err = f"服务器无法保存上传文件：{e}"
+            if not src:
+                return self.send(400, page("导入未开始",
+                    f'<div class="err">{esc(err or "上传内容无效")}</div>' + back, user))
+            now = time.time()
+            with _IMPORT_JOBS_LOCK:
+                for k in [k for k, v in _IMPORT_JOBS.items()
+                          if now - v.get("started", now) > 86400]:
+                    _IMPORT_JOBS.pop(k, None)
+                job_id = secrets.token_urlsafe(12)
+                _IMPORT_JOBS[job_id] = {"state": "running", "text": "准备中…", "pct": 0,
+                                        "started": now, "result": None}
+            core.IMPORT_FLAG.set()          # 立刻挡住其它请求，避免换库过程中读写半套数据
+            try:
+                core.cancel_all_judges()    # 正在跑的评测先停掉（记为已中止）
+            except Exception:
+                pass
+            threading.Thread(target=_run_import_job, args=(job_id, Path(src)),
+                             daemon=True).start()
+            return self.send(303, "", headers=[("Location", f"/manage?tab=import&job={job_id}")])
 
         # ===================== 分片上传（大 zip 穿越 Cloudflare 单请求上限） =====================
         if path in ("/upload/begin", "/upload/chunk", "/upload/finish", "/upload/abort"):

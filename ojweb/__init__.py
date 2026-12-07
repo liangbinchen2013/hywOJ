@@ -2,7 +2,7 @@
 """hywOJ Web 层：对外接口与拆分前完全一致（由 oj_server.py 再导出）。"""
 import types as _types
 
-from . import (state, assets, jobs, base, helpers, uploads, routes_get, routes_post,
+from . import (state, assets, jobs, base, helpers, uploads, dataimport, routes_get, routes_post,
                routes_site, routes_content, routes_user, routes_problem, routes_contest, routes_admin)
 
 from .base import HandlerBase
@@ -24,7 +24,7 @@ class Handler(GetRoutesMixin, GetSiteRoutesMixin, GetContentRoutesMixin, GetUser
     pass
 
 
-for _m in (state, assets, jobs, base, helpers, uploads, routes_get, routes_post,
+for _m in (state, assets, jobs, base, helpers, uploads, dataimport, routes_get, routes_post,
            routes_site, routes_content, routes_user, routes_problem, routes_contest, routes_admin):
     for _n in dir(_m):
         if _n.startswith("__") or _n == "Handler":

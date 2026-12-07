@@ -14,6 +14,7 @@ import oj_core as core
 from .state import *
 from .assets import *
 from .jobs import _auto_rating_tick
+from .dataimport import import_job_snapshot
 
 
 
@@ -61,7 +62,7 @@ class HandlerBase(BaseHTTPRequestHandler):
         if path in ("/login", "/register"):
             return MAX_LOGIN_BODY
         if (path.startswith("/upload/") or path == "/create_problem"
-                or path.endswith("/data/upload")):
+                or path == "/admin/import_data" or path.endswith("/data/upload")):
             return MAX_UPLOAD_BYTES
         return MAX_SMALL_BODY
 
@@ -229,6 +230,12 @@ class HandlerBase(BaseHTTPRequestHandler):
     def do_GET(self):
         import traceback
         path = urllib.parse.urlparse(self.path).path
+        if core.IMPORT_FLAG.is_set():
+            # 数据导入进行中：数据库/目录可能正被整体换掉，只放行进度查询与静态资源
+            if path == "/admin/import_status":
+                return self._json(import_job_snapshot(self._qget("job")))
+            if not path.startswith("/static/"):
+                return self._import_wait_page()
         if not path.startswith("/static/"):
             _auto_rating_tick()
         if not path.startswith("/static/") and core.ip_banned(self.client_ip()):
@@ -252,6 +259,8 @@ class HandlerBase(BaseHTTPRequestHandler):
     def do_POST(self):
         import traceback
         path = urllib.parse.urlparse(self.path).path
+        if core.IMPORT_FLAG.is_set():
+            return self._import_wait_page()      # 导入期间不接受任何写操作
         _auto_rating_tick()
         if core.ip_banned(self.client_ip()):
             return self.send(403, page("访问受限",

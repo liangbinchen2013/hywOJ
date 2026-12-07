@@ -15,6 +15,7 @@ from .state import *
 from .assets import *
 from .assets import _first_diff
 from .jobs import *
+from .dataimport import import_job_snapshot
 
 
 
@@ -24,6 +25,9 @@ from .jobs import *
 class GetRoutesMixin:
     # ===================== GET 路由 =====================
     def route_get(self, path):
+        if path == "/admin/import_status":
+            # 导入进度：只读内存状态，不碰数据库（导入正把 data/ 换掉的瞬间也能用）
+            return self._json(import_job_snapshot(self._qget("job")))
         if path == "/admin/rejudge_status":
             user = self.current_user()
             if not core.has_any_perm(user):

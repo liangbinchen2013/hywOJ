@@ -14,6 +14,7 @@ import oj_core as core
 from .state import *
 from .assets import *
 from .state import _UPLOADS, _UPLOAD_LOCK
+from .dataimport import _IMPORT_WAIT_HTML
 
 
 
@@ -79,5 +80,29 @@ class UploadMixin:
         except Exception:
             pass
         return None
+
+    def _take_upload_file(self, token, uid):
+        """取走分片上传拼好的文件，返回路径而不是 bytes。
+
+        数据快照包动辄几百 MB，读进内存会直接把进程撑爆；导入逻辑按文件流式解压。
+        """
+        token = str(token or "")
+        if not token:
+            return None, "缺少上传凭证"
+        with _UPLOAD_LOCK:
+            rec = _UPLOADS.get(token)
+            if not rec or rec["uid"] != uid:
+                return None, "上传凭证无效或已过期，请重新上传"
+            if rec["got"] != rec["total"]:
+                return None, f"上传未完成（{rec['got']}/{rec['total']} 字节），请重新上传"
+            _UPLOADS.pop(token, None)
+        path = Path(rec["path"])
+        if not path.is_file():
+            return None, "上传的临时文件已不存在，请重新上传"
+        return path, ""
+
+    def _import_wait_page(self):
+        return self.send(503, _IMPORT_WAIT_HTML,
+                         headers=[("Retry-After", "4"), ("Cache-Control", "no-store")])
 
 
