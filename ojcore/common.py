@@ -3,8 +3,6 @@
 
 由原 oj_core.py 按功能拆分；对外接口由 oj_core.py 统一再导出，行为不变。
 """
-from .common import *
-
 
 # -*- coding: utf-8 -*-
 """hywOJ 核心模块 v2：用户系统 + 数据库 + 评测引擎 + Markdown 渲染"""
@@ -429,11 +427,13 @@ def init_db():
     # 专栏域（公开/隐藏）
     if "domain" not in acols:
         c.execute("ALTER TABLE articles ADD COLUMN domain TEXT DEFAULT 'public'")
-    # 会话过期：旧库没有 expires_at 列，补上并让升级前的旧会话立即失效（安全优先）
+    # 会话过期：旧库没有 expires_at 列，补上。升级前的旧会话没有过期时间，
+    # 这里按「从今天起 30 天」补齐，而不是立刻作废——否则一次升级会把所有在线用户
+    # （包括刚刚被管理员改过名的账号）全部踢下线。之后新会话统一由 create_session 写死 30 天。
     scols = [r[1] for r in c.execute("PRAGMA table_info(sessions)").fetchall()]
     if "expires_at" not in scols:
         c.execute("ALTER TABLE sessions ADD COLUMN expires_at TEXT DEFAULT ''")
-    c.execute("UPDATE sessions SET expires_at=datetime('now','localtime','-1 minute') "
+    c.execute("UPDATE sessions SET expires_at=datetime('now','localtime','+30 days') "
               "WHERE COALESCE(expires_at,'')=''")
     # 旧专栏文章一次性视为「已通过审核」，避免改版后原有内容从专栏区消失
     audit_marker = DATA / ".articles_audit_migrated"
