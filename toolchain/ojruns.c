@@ -33,6 +33,13 @@
 #include <linux/seccomp.h>
 #include <linux/audit.h>
 
+#ifndef SECCOMP_RET_KILL_PROCESS
+#define SECCOMP_RET_KILL_PROCESS SECCOMP_RET_KILL
+#endif
+
+/* x32 ABI 的系统调用号带这一位；只比对 __NR_clone 等会漏掉 x32 变体 */
+#define X32_SYSCALL_BIT 0x40000000u
+
 static long long env_ll(const char *name) {
     const char *s = getenv(name);
     if (!s || !*s) return 0;
@@ -84,14 +91,15 @@ int main(int argc, char **argv) {
         struct sock_filter filter[] = {
             /* 0 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
             /* 1 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
-            /* 2 */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),   /* 非 x86_64 直接放行 */
+            /* 2 */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),  /* 非 x86_64 直接杀 */
             /* 3 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-            /* 4 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 4, 0),
-            /* 5 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fork, 3, 0),
-            /* 6 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_vfork, 2, 0),
-            /* 7 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 1, 0),
-            /* 8 */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-            /* 9 */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),    /* 命中：SIGSYS */
+            /* 4 */ BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, X32_SYSCALL_BIT, 5, 0),
+            /* 5 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 4, 0),
+            /* 6 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fork, 3, 0),
+            /* 7 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_vfork, 2, 0),
+            /* 8 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 1, 0),
+            /* 9 */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+            /* 10 */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),   /* 命中：SIGSYS（含 x32） */
         };
         struct sock_fprog prog = {
             .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),

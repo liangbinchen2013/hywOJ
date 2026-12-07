@@ -1,0 +1,650 @@
+# -*- coding: utf-8 -*-
+"""hywOJ 回归自测：每条断言“攻击被拦截 / 正常功能仍可用”。
+
+用法：python tests/verify_fixes.py
+- 自动把当前源码复制到 run/verify_env，用空数据库在 8124 端口启动隔离实例；
+- 全程不读写真实 data/，跑完自动关闭实例；
+- 证据写入 run/verify_evidence/（含 results.json 与 server.log）。
+Windows 开发机用 HYWOJ_ALLOW_UNSANDBOXED=1 允许无 bwrap 评测；Linux 有沙箱时可去掉。
+"""
+import http.client, urllib.parse, sqlite3, os, re, json, shutil, sys, time, subprocess, html, socket, atexit
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENV = os.path.join(ROOT, "run", "verify_env")
+EVID = os.path.join(ROOT, "run", "verify_evidence")
+DB = os.path.join(ENV, "data", "oj.db")
+HOST, PORT = "127.0.0.1", 8124
+os.makedirs(EVID, exist_ok=True)
+
+RESULTS = []
+SERVER = None
+_SERVER_LOG = None
+
+
+def _port_open():
+    try:
+        socket.create_connection((HOST, PORT), timeout=0.5).close()
+        return True
+    except OSError:
+        return False
+
+
+def _start_isolated_server():
+    """在当前源码的副本上启动空库实例，确保测的是工作区代码且不碰真实数据。"""
+    global SERVER, _SERVER_LOG
+    if _port_open():
+        raise SystemExit("端口 %d 已被占用，请先停掉旧实例再运行" % PORT)
+    shutil.rmtree(ENV, ignore_errors=True)
+    os.makedirs(os.path.join(ENV, "run"), exist_ok=True)
+    for name in ("oj_server.py", "oj_core.py", "oj_sandbox.py", "ojcore", "ojweb",
+                 "static", "toolchain"):
+        src = os.path.join(ROOT, name)
+        dst = os.path.join(ENV, name)
+        if not os.path.exists(src):
+            continue
+        if os.path.isdir(src):
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+    env = dict(os.environ, HYWOJ_PORT=str(PORT), HYWOJ_ALLOW_UNSANDBOXED="1",
+               PYTHONIOENCODING="utf-8")
+    _SERVER_LOG = open(os.path.join(EVID, "server.log"), "w", encoding="utf-8")
+    SERVER = subprocess.Popen([sys.executable, "oj_server.py"], cwd=ENV, env=env,
+                              stdout=_SERVER_LOG, stderr=subprocess.STDOUT)
+    for _ in range(100):
+        if _port_open():
+            return
+        time.sleep(0.2)
+    SERVER.terminate()
+    raise SystemExit("隔离实例启动失败，见 run/verify_evidence/server.log")
+
+
+def _stop_isolated_server():
+    global SERVER
+    if SERVER is not None:
+        SERVER.terminate()
+        try:
+            SERVER.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            SERVER.kill()
+        SERVER = None
+    if _SERVER_LOG is not None:
+        _SERVER_LOG.flush()
+
+
+atexit.register(_stop_isolated_server)
+_start_isolated_server()
+
+
+def record(tid, name, ok, detail="", evidence=None):
+    RESULTS.append({"id": tid, "name": name, "ok": bool(ok),
+                    "detail": str(detail)[:500], "evidence": evidence or []})
+    print(("PASS " if ok else "FAIL ") + tid + " " + name + ((" | " + str(detail)[:150]) if detail else ""))
+
+
+def save(name, data):
+    path = os.path.join(EVID, name)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, indent=2))
+    return os.path.basename(path)
+
+
+class Client:
+    def __init__(self):
+        self.cookie = ""
+        self.headers = {}
+
+    def req(self, method, path, body=None, ctype="application/x-www-form-urlencoded",
+            headers=None, timeout=300):
+        conn = http.client.HTTPConnection(HOST, PORT, timeout=timeout)
+        hd = dict(self.headers)
+        hd.update(headers or {})
+        data = None
+        if body is not None:
+            data = body.encode("utf-8") if isinstance(body, str) else body
+            hd.setdefault("Content-Type", ctype)
+            hd["Content-Length"] = str(len(data))
+        if self.cookie:
+            hd["Cookie"] = self.cookie
+        try:
+            conn.request(method, path, body=data, headers=hd)
+            r = conn.getresponse()
+            raw = r.read().decode("utf-8", "replace")
+            self.last_headers = dict(r.getheaders())
+            sc = r.getheader("Set-Cookie")
+            if sc:
+                m = re.match(r"(oj_token=[^;]+)", sc)
+                if m:
+                    self.cookie = m.group(1)
+            status = r.status
+        except ConnectionError as e:
+            # 服务端在读取大 body 前主动断开（413 后 close），属预期拦截
+            status, raw, self.last_headers = 0, "connection-aborted: %s" % e, {}
+        finally:
+            conn.close()
+        return status, raw, self.last_headers
+
+    def get(self, path, headers=None, timeout=300):
+        return self.req("GET", path, None, headers=headers, timeout=timeout)
+
+    def post(self, path, fields, headers=None):
+        return self.req("POST", path, urllib.parse.urlencode(fields, doseq=True), headers=headers)
+
+
+def dbq(sql, args=()):
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(sql, args).fetchall()
+    conn.close()
+    return rows
+
+
+def dbx(sql, args=()):
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.execute(sql, args)
+    conn.commit()
+    conn.close()
+
+
+def loc_id(h, pat):
+    m = re.search(pat, h.get("Location", ""))
+    return int(m.group(1)) if m else 0
+
+
+def create_problem(c, title, domain="public", allow_solution=True):
+    fields = {"title": title, "description": "d", "difficulty": "入门",
+              "time_limit": "1000", "memory_limit": "256", "scoring": "average",
+              "sample_in": "1 2\n", "sample_out": "3\n"}
+    if allow_solution:
+        fields["allow_solution"] = "1"
+    if domain:
+        fields["domain"] = domain
+    st, body, h = c.post("/create_problem", fields)
+    pid = loc_id(h, r"/problem/(\d+)")
+    if pid:
+        c.post("/problem/%d/data/add" % pid, {"input": "5 7\n", "output": "12\n"})
+    return pid, st
+
+
+def create_contest(c, title, rule="ioi", domain="public", **extra):
+    fields = {"title": title, "description": "d", "rule": rule,
+              "start_time": "2020-01-01 00:00:00", "end_time": "2099-12-31 23:59:59"}
+    if domain:
+        fields["domain"] = domain
+    fields.update(extra)
+    st, body, h = c.post("/create_contest", fields)
+    return loc_id(h, r"/contest/(\d+)/edit"), st
+
+
+def submit(c, pid, code, contest_id=0):
+    f = {"problem_id": str(pid), "language": "python3", "code": code}
+    if contest_id:
+        f["contest_id"] = str(contest_id)
+    st, body, h = c.post("/submit", f)
+    return loc_id(h, r"/result/(\d+)"), st, body, h
+
+
+admin, u1, u2, anon = Client(), Client(), Client(), Client()
+
+# ===================== V00 账号与基础数据 =====================
+for name, c in (("auditadmin", admin), ("neguser1", u1), ("neguser2", u2)):
+    c.post("/register", {"username": name, "password": "Passw0rd!x", "nickname": name})
+rows = dbq("SELECT uid,username,is_admin FROM users ORDER BY uid")
+uid1 = rows[0]["uid"]
+uid2 = rows[1]["uid"]
+uid3 = rows[2]["uid"]
+record("V00", "register 3 users; first is admin",
+       len(rows) == 3 and rows[0]["is_admin"] == 1, [dict(r) for r in rows])
+
+P, st = create_problem(admin, "fix-problem-XYZ")
+HP, st2 = create_problem(admin, "fix-hidden-XYZ", domain="hidden")
+D1, _ = create_problem(admin, "del-one")
+D2, _ = create_problem(admin, "del-two")
+record("V01", "create problems incl. hidden", all([P, HP, D1, D2]), {"P": P, "HP": HP})
+
+sid_ac, st, _, _ = submit(u1, P, "a,b=map(int,input().split())\nprint(a+b)\n")
+ac_row = dbq("SELECT status FROM submissions WHERE id=?", (sid_ac,))
+record("V02", "normal judging still works (dev mode)", st == 303 and ac_row and ac_row[0]["status"] == "AC",
+       {"sid": sid_ac, "status": ac_row[0]["status"] if ac_row else None})
+
+# ===================== V03 大 body 在读取前被拒绝 =====================
+# 只发 headers，声明 50MB Content-Length；服务端必须在读取 body 前直接回 413
+import socket
+sock = socket.create_connection((HOST, PORT), timeout=30)
+sock.sendall(("POST /login HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+              "Content-Length: %d\r\nConnection: close\r\n\r\n" % (HOST, PORT, 50 * 1024 * 1024)).encode())
+head = sock.recv(4096).decode("utf-8", "replace").split("\r\n")[0]
+sock.close()
+record("V03", "P0-2 50MB declared Content-Length rejected before read (413)",
+       " 413 " in head, {"status_line": head})
+
+# ===================== V04 bulk unban 越权被拒 =====================
+admin.post("/admin/ban_user", {"uid": str(uid3)})
+st, body, h = u1.post("/admin/bulk_user", {"action": "unban", "uids": str(uid3)})
+still = dbq("SELECT is_banned FROM users WHERE uid=?", (uid3,))[0]["is_banned"]
+st_login, _, _ = u2.post("/login", {"username": "neguser2", "password": "Passw0rd!x"})
+record("V04", "P1-1 normal user cannot bulk-unban", st == 403 and still == 1,
+       {"http": st, "is_banned": still})
+admin.post("/admin/unban_user", {"uid": str(uid3)})
+u2.post("/login", {"username": "neguser2", "password": "Passw0rd!x"})
+
+# ===================== V05 工单自助提权被拒 =====================
+admin.post("/admin/set_perms", {"uid": str(uid2), "p_ticket": "1"})
+st, body, h = u1.post("/tickets/new", {"kind": "perm", "perm_target": "contest",
+                                       "perm_action": "grant", "title": "self", "content": "self"})
+tid = loc_id(h, r"/ticket/(\d+)")
+st_self, body_self, _ = u1.post("/ticket/%d/approve_perm" % tid, {})
+perms_after_self = dbq("SELECT perm_contest FROM users WHERE uid=?", (uid2,))[0]["perm_contest"]
+st_admin, _, _ = admin.post("/ticket/%d/approve_perm" % tid, {})
+perms_after_admin = dbq("SELECT perm_contest FROM users WHERE uid=?", (uid2,))[0]["perm_contest"]
+save("V05_ticket.html", body_self)
+record("V05", "P1-2 self-approval blocked, other admin can still approve",
+       perms_after_self == 0 and perms_after_admin == 1
+       and ("不能审批自己" in body_self or st_self != 303),
+       {"self_http": st_self, "after_self": perms_after_self, "admin_http": st_admin,
+        "after_admin": perms_after_admin})
+admin.post("/admin/set_perms", {"uid": str(uid2)})   # 复位
+
+# ===================== V06 文章自审被拒 =====================
+admin.post("/admin/set_perms", {"uid": str(uid2), "p_ticket": "1"})
+st, body, h = u1.post("/articles/new", {"title": "self-audit-XYZ", "category": "personal", "content": "c"})
+aid = loc_id(h, r"/article/(\d+)")
+u1.post("/article/%d/request_audit" % aid, {})
+trow = dbq("SELECT id FROM tickets WHERE kind='article' AND article_id=? ORDER BY id DESC LIMIT 1", (aid,))
+st_a, body_a, _ = u1.post("/ticket/%d/article_audit" % (trow[0]["id"] if trow else 0),
+                          {"status": "approved", "note": "self"})
+arow = dbq("SELECT audit_status FROM articles WHERE id=?", (aid,))[0]
+save("V06_article_audit.html", body_a)
+record("V06", "P1-2 self article audit blocked", arow["audit_status"] != "approved",
+       {"http": st_a, "status": arow["audit_status"]})
+admin.post("/admin/set_perms", {"uid": str(uid2)})
+
+# ===================== V07 XSS：删除确认改为 data 属性 =====================
+payload = "x',alert(document.domain),'y"
+st, body, h = u1.post("/create_contest", {"title": payload, "description": "d", "rule": "ioi",
+                                          "start_time": "2020-01-01 00:00:00",
+                                          "end_time": "2099-12-31 23:59:59"})
+cid_x = loc_id(h, r"/contest/(\d+)/edit")
+st, page, h = admin.get("/contest/%d" % cid_x)
+bad_handler = re.search(r'(?<![\w-])on\w+="[^"]*alert\(document\.domain\)', page)
+good_data = "data-confirm=" in page
+save("V07_contest_page.html", page)
+record("V07", "P1-3 contest title no longer lands in an inline JS handler",
+       not bad_handler and good_data, {"bad_handler": bool(bad_handler), "data_confirm": good_data})
+
+# 文章删除
+st, body, h = u1.post("/articles/new", {"title": "art" + payload, "category": "personal", "content": "x"})
+aid_x = loc_id(h, r"/article/(\d+)")
+st, apage, h = admin.get("/article/%d" % aid_x)
+bad_a = re.search(r'(?<![\w-])on\w+="[^"]*alert\(document\.domain\)', apage)
+record("V07b", "P1-3 article title no longer lands in inline JS", not bad_a,
+       {"bad_handler": bool(bad_a)})
+save("V07b_article_page.html", apage)
+
+# 改名 prompt
+rename_payload = "x'),alert(9),('y"
+admin.post("/admin/rename_user", {"uid": str(uid3), "username": rename_payload})
+st, mpage, h = admin.get("/manage?tab=users")
+bad_r = re.search(r'(?<![\w-])on\w+="[^"]*alert\(9\)', mpage)
+good_r = 'data-rename-name=' in mpage
+save("V07c_manage.html", mpage)
+record("V07c", "P1-3 rename prompt uses data attributes, no inline JS payload",
+       not bad_r and good_r, {"bad_handler": bool(bad_r), "data_rename": good_r})
+admin.post("/admin/rename_user", {"uid": str(uid3), "username": "neguser2"})
+
+# 标签删除确认
+payload_tag = "tag',alert(7),'x"
+admin.post("/tags/add", {"name": payload_tag, "color": "#123456"})
+st, tpage, h = admin.get("/tags")
+bad_t = re.search(r'(?<![\w-])on\w+="[^"]*alert\(7\)', tpage)
+good_t = "data-confirm=" in tpage
+save("V07d_tags.html", tpage)
+record("V07d", "P1-3 tag delete confirm no inline JS", not bad_t and good_t,
+       {"bad_handler": bool(bad_t), "data_confirm": good_t})
+
+# ===================== V08 代码安全正则 =====================
+sys.path.insert(0, ROOT)
+os.environ["HYWOJ_ALLOW_UNSANDBOXED"] = "1"
+import oj_core as core_root
+checks = {
+    "cpp_basic": core_root.check_code_safety('std::basic_ifstream<char> f("x");', "cpp14")[0],
+    "cpp_ifstream": core_root.check_code_safety('std::ifstream f;', "cpp14")[0],
+    "py_fileio": core_root.check_code_safety('import io\nio.FileIO("x")', "python3")[0],
+    "py_open": core_root.check_code_safety('print(open("x").read())', "python3")[0],
+}
+record("V08", "P1-4 basic_ifstream / io.FileIO now blocked by safety policy",
+       (not checks["cpp_basic"]) and (not checks["cpp_ifstream"])
+       and (not checks["py_fileio"]) and (not checks["py_open"]), checks)
+
+# ===================== V09 沙箱缺失时 fail-closed（子进程） =====================
+code = ("import sys, tempfile; sys.path.insert(0, %r); import oj_core; "
+        "r = oj_core._sb_run([sys.executable, '-c', 'print(1)'], workdir=tempfile.mkdtemp(), phase='run'); "
+        "print('RC=', r.returncode)") % ROOT
+env2 = dict(os.environ)
+env2.pop("HYWOJ_ALLOW_UNSANDBOXED", None)
+rp = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env2)
+save("V09_failclosed.txt", rp.stdout + "\n" + rp.stderr[-500:])
+record("V09", "P0-1/_sb_run fail-closed when sandbox missing", "RC= 126" in rp.stdout,
+       rp.stdout.strip()[-80:])
+
+# ===================== V10 Hack 运行确实走 _sb_run =====================
+calls = []
+
+
+class _FakeR:
+    returncode = 0
+    stdout = b"ok"
+    stderr = b""
+    anomalies = []
+    truncated = False
+    memory_peak = 0
+    memory_exceeded = False
+    cpu_ms = 0
+
+
+def _fake_sb(cmd, **kw):
+    calls.append(kw)
+    return _FakeR()
+
+
+import importlib
+_impl_mod = importlib.import_module(core_root.run_on_input.__module__)
+_orig_sb = _impl_mod._sb_run
+_impl_mod._sb_run = _fake_sb
+try:
+    status, out = core_root.run_on_input("print(1)", "python3", "", job={})
+finally:
+    _impl_mod._sb_run = _orig_sb
+record("V10", "P0-1 run_on_input goes through _sb_run (Hack path sandboxed)",
+       status == "AC" and calls and calls[0].get("phase") == "run",
+       {"status": status, "calls": len(calls)})
+
+# ===================== V11 未审核题解不公开 =====================
+st, body, h = u1.post("/articles/new", {"title": "pending-sol-XYZ", "category": "solution",
+                                        "problem_id": str(P), "content": "pending body"})
+aid_sol = loc_id(h, r"/article/(\d+)")
+st, spage, h = anon.get("/problem/%d/solutions" % P)
+arow = dbq("SELECT audit_status FROM articles WHERE id=?", (aid_sol,))[0]
+record("V11", "P2-1 pending solution hidden from public solutions page",
+       arow["audit_status"] == "pending" and "pending-sol-XYZ" not in spage,
+       {"status": arow["audit_status"], "aid": aid_sol})
+
+# ===================== V12 rule_box 不泄露隐藏题 =====================
+CR, _ = create_contest(admin, "rulebox", rule="ioi", domain="public")
+admin.post("/contest/%d/add_problem" % CR, {"problem_id": str(HP)})
+st, cpage, h = anon.get("/contest/%d" % CR)
+leak = ("%d 题 100 分" % HP) in cpage or "fix-hidden-XYZ" in cpage
+record("V12", "P2-2 rule_box / contest page no longer leak hidden problem", not leak,
+       {"hidden_id_in_page": leak})
+save("V12_contest.html", cpage)
+
+# ===================== V13 封榜不再被提交页绕过 =====================
+CF, _ = create_contest(admin, "freeze", rule="icpc", domain="public",
+                       freeze_time="2020-01-02 00:00:00")
+admin.post("/contest/%d/add_problem" % CF, {"problem_id": str(P)})
+admin.post("/contest/%d/add_problem" % CF, {"problem_id": str(HP)})
+submit(u2, P, "a,b=map(int,input().split())\nprint(a+b)\n", contest_id=CF)
+submit(admin, HP, "a,b=map(int,input().split())\nprint(a+b)\n", contest_id=CF)
+st_rank, rank_page, h = anon.get("/contest/%d?tab=rank" % CF)
+st_sub, sub_page, h = anon.get("/contest/%d/submissions" % CF)
+record("V13", "P2-3 frozen contest submissions page hides post-freeze rows and hidden title",
+       "封榜" in rank_page and 'class="st AC"' not in sub_page
+       and "fix-hidden-XYZ" not in sub_page,
+       {"frozen": "封榜" in rank_page, "ac": 'class="st AC"' in sub_page,
+        "hidden_title": "fix-hidden-XYZ" in sub_page})
+save("V13_submissions.html", sub_page)
+
+# ===================== V14 OI 源码访问控制 =====================
+CO, _ = create_contest(admin, "oi-source", rule="oi", domain="public")
+admin.post("/contest/%d/add_problem" % CO, {"problem_id": str(P)})
+o_sid, st_o, _, _ = submit(u2, P, "a,b=map(int,input().split())\nprint(a+b)\n", contest_id=CO)
+st_anon, _, _ = anon.get("/result/%d/code" % o_sid)
+st_owner, own_code, _ = u2.get("/result/%d/code" % o_sid)
+st_admin, admin_code, _ = admin.get("/result/%d/code" % o_sid)
+record("V14", "P2-4 OI source: anon blocked, owner/admin allowed",
+       st_anon == 403 and st_owner == 200 and "input().split()" in own_code
+       and st_admin == 200,
+       {"anon": st_anon, "owner": st_owner, "admin": st_admin})
+
+# ===================== V15 隐藏域讨论不泄漏 =====================
+st, body, h = u1.post("/discuss/new", {"board": "problem", "problem_id": str(HP),
+                                       "title": "hidden-post-XYZ", "content": "hi"})
+st_d, dpage, h = anon.get("/discuss")
+st_home, home_page, h = anon.get("/")
+record("V15", "P2-5 hidden problem discussion hidden from /discuss and home",
+       "hidden-post-XYZ" not in dpage and "hidden-post-XYZ" not in home_page,
+       {"post_http": st, "discuss": "hidden-post-XYZ" in dpage,
+        "home": "hidden-post-XYZ" in home_page})
+
+# ===================== V16 删题分值对齐 + 悬空引用清理 =====================
+CS, _ = create_contest(admin, "score-fix", rule="ioi", domain="public")
+admin.post("/contest/%d/add_problem" % CS, {"problem_id": str(D1)})
+admin.post("/contest/%d/add_problem" % CS, {"problem_id": str(D2)})
+admin.post("/contest/%d/edit" % CS, {"title": "score-fix", "description": "d", "rule": "ioi",
+                                     "start_time": "2020-01-01 00:00:00",
+                                     "end_time": "2099-12-31 23:59:59",
+                                     "score_%d" % D1: "30", "score_%d" % D2: "70"})
+st, body, h = u1.post("/articles/new", {"title": "stale-ref-XYZ", "category": "solution",
+                                        "problem_id": str(D1), "content": "c"})
+stale_aid = loc_id(h, r"/article/(\d+)")
+admin.post("/admin/delete_problem", {"pid": str(D1)})
+crow = dbq("SELECT problem_ids,problem_scores FROM contests WHERE id=?", (CS,))[0]
+srow = dbq("SELECT problem_id FROM articles WHERE id=?", (stale_aid,))[0]
+record("V16", "P2-6 delete problem rebuilds scores and clears stale article ref",
+       crow["problem_ids"] == str(D2) and crow["problem_scores"] == "70"
+       and int(srow["problem_id"] or 0) == 0,
+       {"ids": crow["problem_ids"], "scores": crow["problem_scores"],
+        "article_problem_id": srow["problem_id"]})
+
+# ===================== V17 重测缺源码不再卡 PENDING =====================
+rj_sid, st, _, _ = submit(u1, P, "a,b=map(int,input().split())\nprint(a+b)\n")
+before = dbq("SELECT status FROM submissions WHERE id=?", (rj_sid,))[0]["status"]
+rj_dir = os.path.join(ENV, "data", "users", "%d_neguser1" % uid2, "submissions", str(rj_sid))
+if os.path.isdir(rj_dir):
+    shutil.rmtree(rj_dir)
+admin.post("/admin/rejudge_one", {"sid": str(rj_sid)})
+after = dbq("SELECT status FROM submissions WHERE id=?", (rj_sid,))[0]["status"]
+record("V17", "P2-7 rejudge with missing source keeps previous status",
+       before == "AC" and after == "AC", {"before": before, "after": after})
+
+# ===================== V18 编辑题目限额仍生效 =====================
+st, body, h = u1.post("/create_problem", {"title": "limit-fix", "description": "d",
+                                          "difficulty": "入门", "time_limit": "1000",
+                                          "memory_limit": "256", "scoring": "average",
+                                          "sample_in": "1 2\n", "sample_out": "3\n"})
+EP = loc_id(h, r"/problem/(\d+)")
+u1.post("/problem/%d/data/add" % EP, {"input": "5 7\n", "output": "12\n"})
+st, body, h = u1.post("/problem/%d/edit" % EP, {"title": "limit-fix", "description": "d",
+                                                "difficulty": "入门", "time_limit": "999999999",
+                                                "memory_limit": "999999"})
+erow = dbq("SELECT time_limit,memory_limit FROM problems WHERE id=?", (EP,))[0]
+st2, body2, h = u1.post("/problem/%d/data/1" % EP, {"time_limit": "999999999", "memory_limit": "999999"})
+record("V18", "P2-8 edit problem/data rejects over-limit values",
+       st == 400 and st2 == 400 and erow["time_limit"] == 1000,
+       {"edit_http": st, "case_http": st2, "db_tl": erow["time_limit"]})
+
+# ===================== V19 普通用户不能设 rated/Hack =====================
+RE, _ = create_contest(u1, "rated-fix", rule="ioi", domain="public",
+                       rated="1", hack_enabled="1")
+rrow = dbq("SELECT rated,hack_enabled FROM contests WHERE id=?", (RE,))[0]
+record("V19", "P2-9 normal user rated/hack switches forced off",
+       rrow["rated"] == 0 and rrow["hack_enabled"] == 0, dict(rrow))
+
+# ===================== V20 会话/CSRF =====================
+login = Client()
+st, body, h = login.post("/login", {"username": "neguser1", "password": "Passw0rd!x"})
+ck = h.get("Set-Cookie", "")
+# CSRF：跨站 Origin 被拒
+st_csrf, _, _ = login.post("/list/new", {"title": "csrf-test", "description": ""},
+                           headers={"Origin": "http://evil.example"})
+# 手动过期
+tok = (re.match(r"oj_token=([^;]+)", ck).group(1) if re.match(r"oj_token=([^;]+)", ck) else "")
+if tok:
+    dbx("UPDATE sessions SET expires_at='2020-01-01 00:00:00' WHERE token=?", (tok,))
+c2 = Client()
+c2.cookie = "oj_token=" + tok
+st_home, home_body, h = c2.get("/")
+record("V20", "P2-10 SameSite cookie, CSRF origin check and session expiry work",
+       "SameSite=Lax" in ck and st_csrf == 403 and "登录" in home_body
+       and "neguser1" not in home_body,
+       {"cookie": ck, "csrf_http": st_csrf, "expired_home": st_home})
+u1.post("/login", {"username": "neguser1", "password": "Passw0rd!x"})
+
+# ===================== V21 /api/run 需登录且限速 =====================
+st_anon, body_anon, h = anon.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
+st_run, body_run, h = u1.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
+st_rate, body_rate, h = u1.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
+record("V21", "P2-11 /api/run requires login and rate-limits",
+       st_anon == 403 and st_run == 200 and "42" in body_run and st_rate == 429,
+       {"anon": st_anon, "run": st_run, "rate": st_rate})
+time.sleep(1.1)
+
+# ===================== V22 set_domain 权限修复 =====================
+admin.post("/admin/set_perms", {"uid": str(uid2), "p_contest": "1"})
+st, body, h = u1.post("/admin/set_domain", {"kind": "contest", "id": str(CR), "domain": "public"})
+admin.post("/admin/set_perms", {"uid": str(uid2)})
+record("V22", "P2-12 perm_contest can set contest domain", st == 303, {"http": st})
+
+# ===================== V23 开放重定向修复 =====================
+st, body, h = u1.post("/list/new", {"title": "redirect-fix", "description": ""})
+lid = loc_id(h, r"/list/(\d+)")
+st, body, h = u1.post("/list/%d/delete" % lid, {"back": "//evil.example/x"})
+loc = h.get("Location", "")
+record("V23", "P2-13 back=//evil.example no longer redirects off-site",
+       not loc.startswith("//evil.example"), loc)
+
+# ===================== V24 工单通知超级管理员 =====================
+before_n = dbq("SELECT COUNT(*) n FROM notifications WHERE uid=?", (uid1,))[0]["n"]
+st, body, h = u2.post("/tickets/new", {"kind": "consult", "title": "notify-fix-XYZ",
+                                       "content": "please"})
+newtid = loc_id(h, r"/ticket/(\d+)")
+after_n = dbq("SELECT COUNT(*) n FROM notifications WHERE uid=?", (uid1,))[0]["n"]
+linked = dbq("SELECT COUNT(*) n FROM notifications WHERE uid=? AND link=?",
+             (uid1, "/ticket/%d" % newtid))[0]["n"]
+record("V24", "P2-14 new ticket notifies uid1", after_n == before_n + 1 and linked == 1,
+       {"before": before_n, "after": after_n, "linked": linked})
+
+# ===================== V25 到期禁言不再显示 =====================
+dbx("UPDATE users SET is_muted=1, muted_at='2020-01-01 00:00:00', "
+    "mute_until='2020-01-01 00:00:00', mute_reason='expired' WHERE uid=?", (uid3,))
+st, mpage, h = admin.get("/manage?tab=users")
+shown = "禁言至 2020-01-01 00:00:00" in mpage
+save("V25_manage.html", mpage)
+dbx("UPDATE users SET is_muted=0, muted_at='', mute_until='', mute_reason='' WHERE uid=?", (uid3,))
+record("V25", "P2-15 expired mute no longer shown in manage panel", not shown,
+       {"expired_tag": shown})
+
+# ===================== V26 超长内容被拒 =====================
+big = "A" * 200000
+st, body, h = u1.post("/discuss/new", {"board": "academic", "problem_id": "0",
+                                       "title": "long-fix", "content": big})
+crow = dbq("SELECT COUNT(*) n FROM discussions WHERE title='long-fix'")[0]["n"]
+record("V26", "P3-5 200KB discussion rejected", st == 200 and crow == 0
+       and ("不能超过" in body or "提交失败" in body),
+       {"http": st, "rows": crow})
+
+# ===================== V27 非法比赛时间被拒 =====================
+IT, _ = create_contest(u1, "time-fix", rule="ioi", domain=None)
+before_t = dbq("SELECT start_time,end_time FROM contests WHERE id=?", (IT,))[0]
+st, body, h = u1.post("/contest/%d/edit" % IT, {"title": "time-fix", "description": "d",
+                                                "rule": "ioi", "start_time": "not-a-time",
+                                                "end_time": "2099-99-99 99:99:99"})
+after_t = dbq("SELECT start_time,end_time FROM contests WHERE id=?", (IT,))[0]
+record("V27", "P3-6 invalid contest time rejected", st == 400
+       and dict(after_t) == dict(before_t),
+       {"http": st, "before": dict(before_t), "after": dict(after_t)})
+
+# ===================== V28 README/实现一致 =====================
+readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+srv = (open(os.path.join(ROOT, "oj_server.py"), encoding="utf-8").read()
+       + open(os.path.join(ROOT, "ojweb", "state.py"), encoding="utf-8").read())
+ok_readme = ("512 MB" in readme) and ("4 MB" in readme) and ("4m" in readme)
+ok_code = ('"HYWOJ_MAX_UPLOAD_MB", "512"' in srv) and ("CHUNK_SIZE = 4 * 1024 * 1024" in srv)
+record("V28", "P3-4 README upload/chunk values match code", ok_readme and ok_code,
+       {"readme": ok_readme, "code": ok_code})
+
+# ===================== V29 管理员仍可创建 Hack 赛（功能保留） =====================
+CH, st = create_contest(admin, "hack-ok", rule="icpc", domain="public", hack_enabled="1")
+hrow = dbq("SELECT hack_enabled FROM contests WHERE id=?", (CH,))[0]
+record("V29", "admin can still create Hack-enabled contest (feature kept)",
+       st == 303 and hrow["hack_enabled"] == 1, dict(hrow))
+
+# ===================== V30 全站主要页面冒烟（拆分回归） =====================
+smoke_urls = [
+    "/", "/problems", "/problem/1", "/problem/1/solutions", "/contests",
+    "/contest/%d" % cid_x, "/contest/%d?tab=rank" % cid_x, "/contest/%d?tab=vp" % cid_x,
+    "/contest/%d/submissions" % cid_x, "/submissions", "/discuss", "/articles",
+    "/article/%d" % aid_x, "/lists", "/guzhi", "/manage", "/manage?tab=users",
+    "/tags", "/settings", "/notifications", "/tickets", "/ticket/%d" % tid,
+    "/submit", "/admin/rejudge_status",
+]
+smoke_bad = []
+for u in smoke_urls:
+    st, body, _ = admin.get(u)
+    if st != 200:
+        smoke_bad.append({"url": u, "http": st, "snippet": body[:120]})
+save("V30_smoke.json", smoke_bad)
+record("V30", "GET smoke: %d main pages all 200" % len(smoke_urls),
+       not smoke_bad, {"bad": smoke_bad[:5]})
+
+# ===================== V31 支持 UID 登录 =====================
+c_uid = Client()
+c_uid.post("/register", {"username": "uiduser", "password": "Passw0rd!x", "nickname": "uiduser"})
+uid_new = dbq("SELECT uid FROM users WHERE username='uiduser'")[0]["uid"]
+c_uid2 = Client()
+st_uid, _, _ = c_uid2.post("/login", {"username": "UID %d" % uid_new, "password": "Passw0rd!x"})
+home_uid, home_body, _ = c_uid2.get("/")
+c_bad = Client()
+st_bad, bad_body, _ = c_bad.post("/login", {"username": "UID %d" % uid_new, "password": "wrong-pass"})
+record("V31", "login by UID works and wrong password is rejected",
+       st_uid == 303 and "uiduser" in home_body and st_bad == 200 and "UID 或密码错误" in bad_body,
+       {"login": st_uid, "home": home_uid, "bad_login": st_bad})
+
+# ===================== V32 自助改名 30 天冷却 =====================
+c_ren = Client()
+c_ren.post("/register", {"username": "renuser", "password": "Passw0rd!x", "nickname": "renuser"})
+st_r1, _, _ = c_ren.post("/settings/username", {"username": "renuser2", "password": "Passw0rd!x"})
+name1 = dbq("SELECT username FROM users WHERE uid=(SELECT uid FROM users WHERE username='renuser2')")
+st_r2, _, _ = c_ren.post("/settings/username", {"username": "renuser3", "password": "Passw0rd!x"})
+name2 = dbq("SELECT username FROM users WHERE username IN ('renuser2','renuser3')")
+st_set, settings_page, _ = c_ren.get("/settings")
+c_relogin = Client()
+st_relogin, _, _ = c_relogin.post("/login", {"username": "renuser2", "password": "Passw0rd!x"})
+st_manage, manage_page, _ = admin.get("/manage?tab=users")
+cooldown_hint = ("还需" in settings_page) and ("30 天" in settings_page)
+admin_hint = ("不受用户 30 天改名限制" in manage_page)
+record("V32", "self rename once works, second rename blocked for 30 days",
+       st_r1 == 303 and len(name1) == 1 and st_r2 == 303 and [r["username"] for r in name2] == ["renuser2"]
+       and st_relogin == 303 and cooldown_hint,
+       {"first": st_r1, "second": st_r2, "relogin": st_relogin, "cooldown_hint": cooldown_hint})
+record("V32b", "admin rename confirm explains session/cooldown behavior", admin_hint,
+       {"http": st_manage, "hint": admin_hint})
+
+# ===================== V33 数据导入（upstream 功能）：超管专属 + 口令 + zip 路径防护 =====================
+st_imp, imp_page, _ = admin.get("/manage?tab=import")
+imp_ui = ("数据导入" in imp_page) and ('action="/admin/import_data"' in imp_page)
+st_anon_imp, _, _ = anon.post("/admin/import_data", {"confirm": "覆盖导入"})
+st_u1_imp, _, _ = u1.post("/admin/import_data", {"confirm": "覆盖导入"})
+st_bad_word, _, _ = admin.post("/admin/import_data", {"confirm": "wrong"})
+traversal_ok = (core_root._import_relname("../evil") is None
+                and core_root._import_relname("C:/Windows/x") is None
+                and core_root._import_relname("/etc/passwd") is None
+                and core_root._import_relname("data/oj.db") == "data/oj.db")
+missing_zip_rejected = False
+try:
+    core_root._import_members([])
+except ValueError:
+    missing_zip_rejected = True
+record("V33", "data-import UI is super-admin only; confirm word and zip paths guarded",
+       st_imp == 200 and imp_ui and st_anon_imp == 403 and st_u1_imp == 403
+       and st_bad_word == 400 and traversal_ok and missing_zip_rejected,
+       {"ui": st_imp, "anon": st_anon_imp, "normal": st_u1_imp, "bad_word": st_bad_word,
+        "traversal": traversal_ok, "missing_zip": missing_zip_rejected})
+
+summary = {"total": len(RESULTS), "pass": sum(1 for r in RESULTS if r["ok"]),
+           "fail": sum(1 for r in RESULTS if not r["ok"]), "results": RESULTS}
+save("results.json", summary)
+print("\nSUMMARY: %d/%d passed" % (summary["pass"], summary["total"]))
+for r in RESULTS:
+    if not r["ok"]:
+        print("FAILED:", r["id"], r["name"], "|", r["detail"])
