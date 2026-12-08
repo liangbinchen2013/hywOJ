@@ -1257,14 +1257,18 @@ def approve_perm_ticket(tid, actor):
     elif target == "mute":
         return False, "「禁言状态」只能申请解除或本人自请禁言"
     elif target in dict(PERM_TARGETS):
-        # 授予/解除管理权限本身也需要资格：仅超级管理员或已拥有该项权限的人可操作，
-        # 避免「工单管理员」给自己或他人发任意权限。
-        if int(actor.get("uid") or 0) != 1 and not has_perm(actor, target):
+        # 授予/解除管理权限本身也需要资格：超级管理员、持有「分配权限」的人，
+        # 或已经拥有该项权限的人。但 backup / grant 两项只有超级管理员能动
+        # （否则拿到「分配权限」的人就能自己造一个「备份」权限出来）。
+        is_super = int(actor.get("uid") or 0) == 1
+        if target in SUPER_ONLY_PERMS and not is_super:
+            return False, "「%s」只有超级管理员可以授予或撤销" % dict(PERM_TARGETS)[target]
+        if not is_super and not (has_perm(actor, "grant") or has_perm(actor, target)):
             return False, "你没有授予/解除该权限的资格"
         give = (action == "grant")
         cur = get_perms(t["uid"])
         cur[target] = give
-        set_perms(t["uid"], cur)
+        set_perms(t["uid"], cur, actor_uid=actor.get("uid") or 0)
         label = dict(PERM_TARGETS)[target]
         msg = f"已{'授予' if give else '解除'}该用户的「{label}」权限。"
         notify(t["uid"], "system", f"权限变更：{label} 已{'授予' if give else '解除'}",

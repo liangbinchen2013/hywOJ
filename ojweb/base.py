@@ -5,6 +5,7 @@
 """
 
 import os, sys, json, html, urllib.parse, re, time, threading, secrets, shutil
+import zlib, hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from datetime import datetime
@@ -15,6 +16,47 @@ from .state import *
 from .assets import *
 from .jobs import _auto_rating_tick
 from .dataimport import import_job_snapshot
+
+
+# ---------- 响应压缩 ----------
+_GZIP_MIN_BYTES = 1024
+_GZIP_TYPES = ("text/", "application/json", "application/javascript", "image/svg+xml")
+_GZIP_CACHE = {}          # blake2b(原文) -> gzip 结果（b"" 表示压了不划算）
+_GZIP_CACHE_MAX = 384
+_GZIP_LOCK = threading.Lock()
+
+
+def _accepts_gzip(header):
+    """解析 Accept-Encoding：只认 gzip，且尊重 gzip;q=0 的显式拒绝。"""
+    if not header:
+        return False
+    h = header.lower()
+    return ("gzip" in h) and ("gzip;q=0" not in h.replace(" ", ""))
+
+
+def _gzip_cached(data, ctype):
+    """返回 gzip 后的字节；太小/二进制/压不动时返回 None（照原样发）。"""
+    if len(data) < _GZIP_MIN_BYTES or not ctype:
+        return None
+    if not any(ctype.startswith(t) for t in _GZIP_TYPES):
+        return None
+    key = hashlib.blake2b(data, digest_size=16).digest()
+    with _GZIP_LOCK:
+        if key in _GZIP_CACHE:
+            hit = _GZIP_CACHE[key]
+            return hit or None
+    co = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+    try:
+        out = co.compress(data) + co.flush()
+    except zlib.error:
+        return None
+    if len(out) >= len(data) * 0.95:      # 压不动，别浪费 CPU 也别让浏览器白解压
+        out = b""
+    with _GZIP_LOCK:
+        if len(_GZIP_CACHE) >= _GZIP_CACHE_MAX:
+            _GZIP_CACHE.clear()
+        _GZIP_CACHE[key] = out
+    return out or None
 
 
 
@@ -67,10 +109,19 @@ class HandlerBase(BaseHTTPRequestHandler):
     def send(self, status, body, ctype="text/html; charset=utf-8", headers=None):
         self._resp_sent = True
         data = body.encode("utf-8") if isinstance(body, str) else body
+        hdrs = list(headers or [])
+        # 文本类响应做 gzip：页面（含内联 CSS/JS）动辄 40~80KB，压完只剩 1/6，
+        # 服务器在境外时这一项对首屏时间的影响比任何后端优化都大。
+        # 内容相同的响应（静态资源、公共 CSS）走内存缓存，不重复压缩。
+        if status == 200 and data and _accepts_gzip(self.headers.get("Accept-Encoding")):
+            z = _gzip_cached(data, ctype)
+            if z is not None:
+                data = z
+                hdrs = [("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")] + hdrs
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        for k, v in (headers or []):
+        for k, v in hdrs:
             self.send_header(k, v)
         self.end_headers()
         # HEAD 探测只回响应头，不写正文（避免 BaseHTTPRequestHandler 默认 501）
@@ -298,15 +349,22 @@ class HandlerBase(BaseHTTPRequestHandler):
         return ""
 
     def _cookie_header(self, token, clear=False):
-        """统一 Cookie 属性：HttpOnly + SameSite=Lax（HTTPS 时加 Secure）。"""
+        """统一 Cookie 属性：HttpOnly + SameSite=Lax（HTTPS 时加 Secure）。
+
+        必须带 Max-Age：不带过期时间的 Cookie 是「会话 Cookie」，浏览器一关就没了，
+        哪怕数据库里 sessions 还有 30 天有效期，用户每次重开浏览器都要重新登录。
+        这里与 create_session 的 30 天对齐。
+        """
         if clear:
-            return "oj_token=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+            return ("oj_token=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; "
+                    "Path=/; HttpOnly; SameSite=Lax")
         secure = ""
         proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
         cf = (self.headers.get("CF-Visitor") or "").replace(" ", "")
         if proto == "https" or '"scheme":"https"' in cf:
             secure = "; Secure"
-        return f"oj_token={token}; Path=/; HttpOnly; SameSite=Lax{secure}"
+        return (f"oj_token={token}; Max-Age={SESSION_COOKIE_MAX_AGE}; "
+                f"Path=/; HttpOnly; SameSite=Lax{secure}")
 
     def _safe_back(self, back, default):
         """只允许站内绝对路径，拒绝 //evil.example 这类协议相对 URL。"""

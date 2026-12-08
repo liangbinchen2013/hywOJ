@@ -169,7 +169,7 @@ def _existing_table():
             % (core.SNAPSHOT_KEEP, rows))
 
 
-_CARD_HEAD = """<div class="card"><h2>保存 OJ 快照（仅超管）</h2>
+_CARD_HEAD = """<div class="card"><h2>保存 OJ 快照（需要「备份服务器数据」权限）</h2>
 <p class="meta">把服务器上的整个 <code>data/</code> 目录打包成 <code>hywoj_data_YYYY-MM-DD.zip</code>
 并下载到本地：包含 <code>data/oj.db</code>（用 SQLite 在线备份生成，正在写入的提交也不会损坏）、
 <code>data/problems/</code>（题目与测试数据）、<code>data/users/</code>（用户目录与提交文件）。

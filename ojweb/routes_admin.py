@@ -371,9 +371,9 @@ class GetAdminRoutesMixin:
 {srows or '<p class="meta">暂无待审核内容</p>'}
 <p class="meta" style="margin-top:8px"><a href="/tickets?kind=article">查看全部审核工单 →</a></p></div>"""
 
-            # 权限分配（仅超级管理员）
+            # 权限分配（超级管理员，或持有「分配权限」的人）
             perm_card = ""
-            if is_super:
+            if is_super or P["grant"]:
                 prows = ""
                 q_list, q_pager = self.paginate(
                     c.execute("SELECT * FROM users ORDER BY uid").fetchall(), key="qpage")
@@ -381,16 +381,33 @@ class GetAdminRoutesMixin:
                     if u["uid"] == 1:
                         continue
                     perms = core.get_perms(u["uid"])
-                    checks = "".join(
-                        f'<label style="display:inline-block;margin-right:12px"><input type="checkbox" '
-                        f'name="p_{k}" value="1" {"checked" if perms.get(k) else ""}> {esc(lbl)}</label>'
-                        for k, lbl, _ in core.PERMISSIONS)
+                    items = []
+                    for k, lbl, _d in core.PERMISSIONS:
+                        # 「备份服务器数据」「分配权限」只有超管能动，对其他人置灰
+                        locked = (not is_super) and (k in core.SUPER_ONLY_PERMS)
+                        if locked:
+                            items.append(
+                                '<label style="display:inline-block;margin-right:12px;opacity:.5" '
+                                'title="仅超级管理员可分配">'
+                                f'<input type="checkbox" name="p_{k}" value="1" '
+                                f'{"checked" if perms.get(k) else ""} disabled> {esc(lbl)}</label>')
+                        else:
+                            items.append(
+                                '<label style="display:inline-block;margin-right:12px">'
+                                f'<input type="checkbox" name="p_{k}" value="1" '
+                                f'{"checked" if perms.get(k) else ""}> {esc(lbl)}</label>')
+                    checks = "".join(items)
                     prows += f"""<div class="post-item"><b>UID {u['uid']} · {esc(u['username'])}</b>
 <form method="post" action="/admin/set_perms" style="margin-top:6px">
 <input type="hidden" name="uid" value="{u['uid']}">{checks}
 <button class="btn sm" type="submit" style="margin-left:10px">保存权限</button></form></div>"""
-                perm_card = f"""<div class="card"><h2>权限分配（仅超级管理员）</h2>
-<p class="meta">勾选即授予对应管理权限；超级管理员 UID 1 恒有全部权限，不可修改。</p>
+                _title = "权限分配（超级管理员）" if is_super else "权限分配（你持有「分配权限」）"
+                _hint = ("勾选即授予对应管理权限；超级管理员 UID 1 恒有全部权限，不可修改。"
+                         if is_super else
+                         "你可以给他人分配上面的常规管理权限；置灰的「备份服务器数据」「分配权限」"
+                         "两项只有超级管理员能授予或撤销。")
+                perm_card = f"""<div class="card"><h2>{_title}</h2>
+<p class="meta">{_hint}</p>
 {prows or '<p class="meta">暂无其他用户</p>'}{q_pager}</div>"""
 
             rating_card = ""
@@ -583,9 +600,10 @@ IP 来自 Cloudflare 隧道 → nginx 还原的真实地址；用户重新登录
                 panels.append(("perms", "权限", perm_card))
             if ip_card:
                 panels.append(("security", "安全", ip_card))
-            if is_super:                    # 数据导入只对超管开放（整站覆写，风险最高）
+            if is_super or P["backup"]:     # 备份：持有「备份服务器数据」权限即可
                 panels.append(("snapshot", "保存快照", snapshot_card_html(
                     self._qget("job"), self._qget("msg"))))
+            if is_super:                    # 数据导入只对超管开放（整站覆写，风险最高）
                 panels.append(("import", "数据导入", import_card_html(self._qget("job"))))
 
             keys = [x[0] for x in panels]

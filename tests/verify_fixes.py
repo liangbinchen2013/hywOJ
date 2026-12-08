@@ -498,7 +498,7 @@ st_run, body_run, h = u1.post("/api/run", {"language": "python3", "code": "print
 _t_ret = time.time()
 st_rate, body_rate, h = u1.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
 _gap = time.time() - _t_ret
-if st_rate == 200 and _gap < core_root.RUN_MIN_GAP:
+if st_rate == 200 and _gap < 1.0:      # 与 state.RUN_MIN_GAP 的默认值一致
     st_rate, body_rate, h = u1.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
 record("V21", "P2-11 /api/run requires login and rate-limits",
        st_anon == 403 and st_run == 200 and "42" in body_run and st_rate == 429,
@@ -1048,8 +1048,99 @@ record("V43", "homepage friend links are hardcoded, with no admin config endpoin
        {"home": st_fl_home, "links_visible": fl_ok, "manage_ui": st_fl_ui,
         "no_config_ui": fl_no_ui, "post": st_fl_post})
 
-summary = {"total": len(RESULTS), "pass": sum(1 for r in RESULTS if r["ok"]),
-           "fail": sum(1 for r in RESULTS if not r["ok"]), "results": RESULTS}
+# ===================== V44 登录持久化 / gzip / 静态资源缓存 =====================
+_c44 = Client()
+_st44, _b44, _h44 = _c44.post("/login", {"username": "auditadmin", "password": "Passw0rd!x"})
+_ck44 = _h44.get("Set-Cookie", "") or ""
+ck_persist = ("Max-Age=2592000" in _ck44) and ("HttpOnly" in _ck44)
+_st_gz, _b_gz, _h_gz = admin.get("/", headers={"Accept-Encoding": "gzip"})
+gz_on = _h_gz.get("Content-Encoding") == "gzip"
+_st_pl, _b_pl, _h_pl = admin.get("/")
+gz_off = _h_pl.get("Content-Encoding") is None      # 没声明 gzip 时不能偷偷压
+_m_css = re.search(r'href="/static/app\.css\?v=([0-9a-f]{8,})"', _b_pl)
+_st_css, _b_css, _h_css = anon.get("/static/app.css?v=1")
+css_immut = "immutable" in (_h_css.get("Cache-Control") or "")
+_etag44 = _h_css.get("ETag", "")
+_st_304, _b_304, _ = anon.get("/static/app.css?v=1", headers={"If-None-Match": _etag44})
+_st_k, _b_k, _h_k = anon.get("/static/katex/katex.min.js")
+_k_etag = _h_k.get("ETag", "")
+_st_k304, _b_k304, _ = anon.get("/static/katex/katex.min.js", headers={"If-None-Match": _k_etag})
+record("V44", "persistent login cookie, gzip responses, long-cached static assets",
+       ck_persist and gz_on and gz_off and bool(_m_css) and _st_css == 200 and css_immut
+       and _st_304 == 304 and _b_304 == "" and _st_k == 200 and _st_k304 == 304,
+       {"cookie": _ck44.replace(_c44.cookie, "oj_token=***") if _c44.cookie else _ck44,
+        "gzip": gz_on, "plain_uncompressed": gz_off,
+        "css_ver": (_m_css.group(1) if _m_css else ""), "inline_style_left": "<style>" in _b_pl[:2000],
+        "css": _st_css, "immutable": css_immut, "css_304": _st_304,
+        "katex": _st_k, "katex_kb": round(len(_b_k) / 1024, 1), "katex_304": _st_k304})
+
+# ===================== V45 所有上传统一走分片 =====================
+_st_b, _b_b, _ = admin.post("/upload/begin", {"total": "2048"})
+_tok45 = ""
+try:
+    _tok45 = json.loads(_b_b).get("token", "")
+except Exception:
+    pass
+_st_c, _b_c, _ = admin.req("POST", "/upload/chunk?token=%s&index=0" % urllib.parse.quote(_tok45),
+                           b"y" * 2048, ctype="application/octet-stream")
+_st_f, _b_f, _ = admin.req("POST", "/upload/finish?token=%s" % urllib.parse.quote(_tok45))
+try:
+    chunk_ok = bool(json.loads(_b_c).get("ok")) and bool(json.loads(_b_f).get("ok"))
+except Exception:
+    chunk_ok = False
+_st_pg, _b_pg, _ = admin.get("/create_problem")
+js_unified = ("var picked = fi" in _b_pg) and ("size > CHUNK" not in _b_pg)
+record("V45", "every upload goes through the chunked pipeline (no small-file direct path)",
+       _st_b == 200 and chunk_ok and js_unified,
+       {"begin": _st_b, "chunk": _st_c, "finish": _st_f, "pipeline": chunk_ok,
+        "js_unified": js_unified})
+
+# ===================== V46 「备份」「分配权限」可下放，但不可二次分配 =====================
+c_grant, c_vict = Client(), Client()
+c_grant.post("/register", {"username": "grantor", "password": "Passw0rd!x", "nickname": "grantor"})
+c_vict.post("/register", {"username": "victim", "password": "Passw0rd!x", "nickname": "victim"})
+gid = dbq("SELECT uid FROM users WHERE username='grantor'")[0]["uid"]
+vid = dbq("SELECT uid FROM users WHERE username='victim'")[0]["uid"]
+_st_nog, _, _ = c_grant.post("/admin/set_perms", {"uid": str(vid), "p_problem": "1"})
+_p0 = dbq("SELECT perm_problem,perm_backup,perm_grant FROM users WHERE uid=?", (vid,))[0]
+no_grant_denied = _st_nog == 403 and _p0["perm_problem"] == 0
+
+admin.post("/admin/set_perms", {"uid": str(gid), "p_grant": "1"})
+_granted = dbq("SELECT perm_grant FROM users WHERE uid=?", (gid,))[0]["perm_grant"] == 1
+# 持有 grant 的人可以给他人分配常规管理权限
+_st_ok, _, _ = c_grant.post("/admin/set_perms", {"uid": str(vid), "p_problem": "1"})
+_p1 = dbq("SELECT perm_problem FROM users WHERE uid=?", (vid,))[0]
+can_grant_normal = _st_ok == 303 and _p1["perm_problem"] == 1
+# 但不能把 backup / grant 授予他人
+c_grant.post("/admin/set_perms", {"uid": str(vid), "p_problem": "1",
+                                  "p_backup": "1", "p_grant": "1"})
+_p2 = dbq("SELECT perm_backup,perm_grant FROM users WHERE uid=?", (vid,))[0]
+no_second_grant = _p2["perm_backup"] == 0 and _p2["perm_grant"] == 0
+# 也不能给自己加
+c_grant.post("/admin/set_perms", {"uid": str(gid), "p_grant": "1", "p_backup": "1"})
+_p3 = dbq("SELECT perm_backup FROM users WHERE uid=?", (gid,))[0]
+no_self_grant = _p3["perm_backup"] == 0
+# 超管可以授予，且 grant 持有者不能把它撤销
+admin.post("/admin/set_perms", {"uid": str(gid), "p_backup": "1"})
+c_grant.post("/admin/set_perms", {"uid": str(gid), "p_grant": "1"})    # 试图撤掉 backup
+_p4 = dbq("SELECT perm_backup FROM users WHERE uid=?", (gid,))[0]
+super_grants = _p4["perm_backup"] == 1
+# 有 backup 的人能用快照，但仍然打不开数据导入
+_st_snap, _b_snap, _ = c_grant.get("/manage?tab=snapshot")
+snap_ok = _st_snap == 200 and 'action="/admin/snapshot"' in _b_snap
+_st_st2, _b_st2, _ = c_grant.get("/admin/snapshot_status")
+status_ok = _st_st2 == 200
+_st_imp, _b_imp, _ = c_grant.get("/manage?tab=import")
+import_blocked = _st_imp == 200 and 'action="/admin/import_data"' not in _b_imp
+record("V46", "backup/grant perms are delegable by super admin but never re-delegable",
+       no_grant_denied and _granted and can_grant_normal and no_second_grant
+       and no_self_grant and super_grants and snap_ok and status_ok and import_blocked,
+       {"no_grant_denied": no_grant_denied, "granted": _granted,
+        "can_grant_normal": can_grant_normal, "no_second_grant": no_second_grant,
+        "no_self_grant": no_self_grant, "super_grants": super_grants,
+        "snapshot_ui": snap_ok, "status": status_ok, "import_blocked": import_blocked})
+
+summary = {"total": len(RESULTS), "pass": sum(1 for r in RESULTS if r["ok"]),           "fail": sum(1 for r in RESULTS if not r["ok"]), "results": RESULTS}
 save("results.json", summary)
 print("\nSUMMARY: %d/%d passed" % (summary["pass"], summary["total"]))
 for r in RESULTS:

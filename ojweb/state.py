@@ -38,6 +38,16 @@ MAX_DIRECT_UPLOAD = 32 * 1024 * 1024      # 未分片时的 multipart 直传上�
 # 上限只是防止有人把几十 MB 的文本塞进来把渲染线程算到卡死）。
 MD_PREVIEW_MAX_CHARS = 200 * 1000
 
+# 登录 Cookie 的持久化时长（秒）。必须与 users.create_session 里 sessions.expires_at
+# 的 30 天保持一致：Cookie 不带 Max-Age 就是会话 Cookie，浏览器一关登录态就丢。
+SESSION_COOKIE_MAX_AGE = 30 * 24 * 3600
+
+# 静态资源缓存策略：/static/ 下的文件名不带指纹（katex/codemirror 这类第三方文件
+# 永不改变），用 7 天 + ETag 兜住；带 ?v=<内容哈希> 的内联资源（app.css/app.js）
+# 可以按「一年 + immutable」缓存，浏览器不会再为它们发请求。
+STATIC_CACHE_SECONDS = 7 * 24 * 3600
+ASSET_CACHE_SECONDS = 365 * 24 * 3600
+
 # 分片上传：浏览器把大 zip 切片后逐片 POST，单片远小于 Cloudflare Quick Tunnel 的
 # ~100MB 单请求上限，因此公网也能传超过 100MB 的数据包（总大小仍受 MAX_UPLOAD_MB 约束）。
 UPLOAD_TTL = 2 * 3600          # 未消费的分片临时文件保留时长（秒）

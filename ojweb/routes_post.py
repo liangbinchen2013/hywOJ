@@ -89,14 +89,14 @@ class PostRoutesMixin:
                              daemon=True).start()
             return self.send(303, "", headers=[("Location", f"/manage?tab=import&job={job_id}")])
 
-        # ===================== 保存 OJ 快照（仅超管）：后台打包 data/ 后下载 =====================
+        # ===================== 保存 OJ 快照：需要「备份服务器数据」权限 =====================
         if path == "/admin/snapshot":
             if not user:
                 return self.send(403, page("请先登录",
                     '<div class="card"><h1>请先登录</h1><p><a href="/login">去登录</a></p></div>', None))
-            if user["uid"] != 1:
+            if not core.has_perm(user, "backup"):
                 return self.send(403, page("403",
-                    '<div class="card"><h1>无权限</h1><p>只有超级管理员可以保存数据快照。</p></div>', user))
+                    '<div class="card"><h1>无权限</h1><p>需要「备份服务器数据」权限（可向超级管理员申请）。</p></div>', user))
             job_id, err = start_snapshot_job()
             if not job_id:
                 return self.send(409, page("快照未开始",
@@ -1087,7 +1087,7 @@ class PostRoutesMixin:
                      "/admin/rejudge_one": "rejudge", "/admin/rejudge_problem": "rejudge",
                      "/admin/rejudge_contest": "rejudge", "/admin/rejudge_all": "rejudge",
                      "/admin/rejudge_clear": "rejudge",
-                     "/admin/set_perms": "SUPER", "/admin/sandbox_test": "SUPER",
+                     "/admin/set_perms": "GRANT", "/admin/sandbox_test": "SUPER",
                      "/admin/sandbox_bench": "SUPER", "/admin/ip_ban": "SUPER",
                      "/admin/ip_unban": "SUPER",
                      "/admin/judge_pause": "rejudge", "/admin/judge_stop": "rejudge",
@@ -1098,6 +1098,12 @@ class PostRoutesMixin:
             if need == "SUPER":
                 if user["uid"] != 1:
                     return self.send(403, page("403", "<div class='card'><h1>无权限</h1><p>仅超级管理员可分配权限</p></div>", user))
+            elif need == "GRANT":
+                # 「分配权限」本身可以下放给他人，但被授权者只能分配常规管理权限；
+                # backup / grant 两项的授予与撤销仍然只有超级管理员能做（核心层再兜一次）。
+                if not (user["uid"] == 1 or core.has_perm(user, "grant")):
+                    return self.send(403, page("403", "<div class='card'><h1>无权限</h1>"
+                                               "<p>需要「分配权限」权限（可向超级管理员申请）。</p></div>", user))
             elif need is None:
                 pass   # set_domain / bulk_user / bulk_delete 在各自分支里按 kind/action 校验
             elif need and not core.has_perm(user, need):
@@ -1119,7 +1125,7 @@ class PostRoutesMixin:
                     return self.send(303, "", headers=[("Location", MSGBACK +
                                                        urllib.parse.quote("超级管理员权限不可修改"))])
                 pd = {k: bool(p.get("p_" + k)) for k, _, _ in core.PERMISSIONS}
-                core.set_perms(uid, pd)
+                core.set_perms(uid, pd, actor_uid=user["uid"])
                 return self.send(303, "", headers=[("Location", MSGBACK +
                                                    urllib.parse.quote("已更新用户权限"))])
 

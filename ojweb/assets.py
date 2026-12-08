@@ -5,6 +5,7 @@
 """
 
 import os, sys, json, html, urllib.parse, re, time, threading, secrets, shutil
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from datetime import datetime
@@ -944,11 +945,13 @@ CHUNK_UPLOAD_JS = """<script>
           // 优先取约定名 datafile，其它表单（如题目附件）用第一个 file 输入
           var fi = form.querySelector('input[type=file][name=datafile]')
                    || form.querySelector('input[type=file]');
-          var big = fi && fi.files && fi.files.length && fi.files[0].size > CHUNK;
-          if (!big) {                                    // 小文件：普通表单提交
+          var picked = fi && fi.files && fi.files.length && fi.files[0].size > 0;
+          if (!picked) {                                  // 没选文件：按普通表单走
             if (!ask(form)) { ev.preventDefault(); }
             return;
           }
+          // 统一走分片：再小的文件也切片上传，避免「小文件直传」和「大文件分片」
+          // 两套路径的边界问题（也绕开 Cloudflare 对单请求体积的限制）。
           ev.preventDefault();
           chunked(form, fi);
         });
@@ -1001,6 +1004,10 @@ function cqqCopy(btn){
 
 PAGE_SIZE = 50  # 列表默认每页条数（题库/比赛/记录/讨论/管理面板）
 MAX_CONTEST_PROBLEMS = 26  # 普通用户单场比赛最多添加的赛题数（管理权限不限）
+
+# 内联 CSS 外链成 /static/app.css?v=<内容哈希>：那 20 多 KB 样式表每页重发太浪费，
+# 外链后浏览器按「一年 + immutable」缓存，整站只下载一次；CSS 改动会让版本号变化。
+CSS_VERSION = hashlib.blake2b(CSS.encode("utf-8"), digest_size=8).hexdigest()[:12]
 
 
 _ICONS = {
@@ -1152,7 +1159,7 @@ def page(title, body, user=None, active="", extra_head="", extra_script="", rail
     return """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>%s - hywOJ</title>%s%s
-<style>%s</style></head><body class="%s">
+<link rel="stylesheet" href="/static/app.css?v=%s"></head><body class="%s">
 <header><button class="menu-btn" onclick="document.body.classList.toggle('nav-open')"
   aria-label="菜单"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
   stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
@@ -1189,7 +1196,7 @@ function __renderMath(){
 }
 if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',__renderMath);}
 else{__renderMath();}
-</script></body></html>""" % (esc(title), CDN_KATEX_CSS, extra_head, CSS, body_class, user_html,
+</script></body></html>""" % (esc(title), CDN_KATEX_CSS, extra_head, CSS_VERSION, body_class, user_html,
                               shell_cls, side, body, rail_html, CDN_KATEX_JS, CQQ_SCRIPT,
                               MD_PREVIEW_JS, extra_script)
 def redirect(loc):

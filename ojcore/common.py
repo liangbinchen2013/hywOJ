@@ -425,6 +425,8 @@ def init_db():
                      ("perm_ticket", "INTEGER DEFAULT 0"),      # 工单管理（含用户管理）
                      ("perm_solution", "INTEGER DEFAULT 0"),    # 题解审核
                      ("perm_rejudge", "INTEGER DEFAULT 0"),     # 重测管理（原 perm_submit）
+                     ("perm_backup", "INTEGER DEFAULT 0"),      # 备份服务器数据（快照导出）
+                     ("perm_grant", "INTEGER DEFAULT 0"),       # 分配权限（不可二次分配 backup/grant）
                      ("is_muted", "INTEGER DEFAULT 0"),         # 禁言
                      ("muted_at", "TEXT DEFAULT ''"),
                      ("mute_until", "TEXT DEFAULT ''"),         # 空=永久禁言
@@ -582,6 +584,16 @@ def align_sequences():
 def db():
     conn = sqlite3.connect(str(DB_PATH), timeout=15)
     conn.row_factory = sqlite3.Row
+    # 读多写少的站点：WAL + NORMAL 已经足够安全（崩溃最多丢最后一个事务，
+    # 而每次请求都是单事务提交），换来的是不再每次 commit 都 fsync。
+    try:
+        c = conn.cursor()
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA cache_size=-8192")      # 8MB 页缓存（默认只有 2MB）
+        c.execute("PRAGMA mmap_size=268435456")   # 256MB 内存映射，省掉 read() 拷贝
+        c.execute("PRAGMA temp_store=MEMORY")     # 排序/临时表放内存
+    except sqlite3.Error:
+        pass
     return conn
 
 
@@ -873,7 +885,13 @@ PERMISSIONS = (
     ("ticket", "工单&用户管理", "处理全部工单、设定工单状态；同时拥有用户管理权：封禁/解封、禁言/解除禁言"),
     ("solution", "题解审核", "审核专栏中的题解：通过后对其他用户可见，驳回并填写理由"),
     ("rejudge", "重测管理", "重测单条/批量/全站提交，并可以暂停或强制停止评测"),
+    ("backup", "备份服务器数据", "生成并下载全站数据快照（只读导出；数据导入仍然只有超级管理员能做）"),
+    ("grant", "分配权限", "给其他用户分配管理权限；但不能授予或撤销「备份服务器数据」「分配权限」这两项本身"),
 )
+
+# 只能由超级管理员（uid=1）分配的权限项：拥有 grant 的人不能把它们二次分配给任何人，
+# 也不能从别人身上撤掉（否则等于绕过超管）。
+SUPER_ONLY_PERMS = ("backup", "grant")
 
 
 def has_perm(user, perm):
@@ -912,14 +930,31 @@ def get_perms(uid):
     return d
 
 
-def set_perms(uid, perm_dict):
-    """仅更新合法权限项；超级管理员不可被撤销。"""
+def set_perms(uid, perm_dict, actor_uid=1):
+    """仅更新合法权限项；超级管理员不可被撤销。
+
+    actor_uid 是「谁在改」：只有超级管理员（uid=1）能动 SUPER_ONLY_PERMS
+    （备份 / 分配权限），其他有 grant 权限的人改动会被静默忽略（保留原值）。
+    """
     if uid == 1:
         return
     conn = db()
+    cur = {}
+
+    def _cur(p):
+        if p not in cur:
+            row = conn.execute(f"SELECT perm_{p} AS v FROM users WHERE uid=?", (uid,)).fetchone()
+            cur[p] = bool(row["v"]) if row else False
+        return cur[p]
+
+    is_super = int(actor_uid or 0) == 1
     for p, _, _ in PERMISSIONS:
-        if p in perm_dict:
-            conn.execute(f"UPDATE users SET perm_{p}=? WHERE uid=?", (1 if perm_dict[p] else 0, uid))
+        if p not in perm_dict:
+            continue
+        val = bool(perm_dict[p])
+        if p in SUPER_ONLY_PERMS and not is_super:
+            val = _cur(p)          # 非超管：既不能授予也不能撤销，保持原状
+        conn.execute(f"UPDATE users SET perm_{p}=? WHERE uid=?", (1 if val else 0, uid))
     # 旧列同步：勾选工单管理即代表拥有用户管理权
     if "ticket" in perm_dict:
         conn.execute("UPDATE users SET perm_user=? WHERE uid=?", (1 if perm_dict["ticket"] else 0, uid))
