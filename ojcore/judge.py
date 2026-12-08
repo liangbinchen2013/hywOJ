@@ -489,7 +489,7 @@ def judge(code, lang, cases, scoring="average", job=None):
             except OSError:
                 return ""
 
-        def run_one(idx, case):
+        def _run_one(idx, case):
             """跑单个测试点：每次都是**全新容器**，容器退出即等价于沙箱重启。"""
             if cancel.is_set() or (_sid and judge_cancelled(_sid)):
                 return {"case": idx, "status": "SKIP", "score": 0, "runtime": 0}
@@ -532,18 +532,22 @@ def judge(code, lang, cases, scoring="average", job=None):
                     return {"case": idx, "status": "MLE", "score": 0, "runtime": elapsed,
                             "memory": mem_peak}
                 if cpu_ms and cpu_ms > tl:
-                    return {"case": idx, "status": "TLE", "score": 0, "runtime": cpu_ms}
+                    return {"case": idx, "status": "TLE", "score": 0, "runtime": cpu_ms,
+                            "memory": mem_peak}
                 if r.returncode != 0:
                     err_txt = _decode_console(r.stderr or b"").strip()[:800]
                     note = _rc_note(r.returncode)
                     if note:
                         err_txt = (err_txt + "\n" + note).strip() if err_txt else note
                     return {"case": idx, "status": "RE", "score": 0, "runtime": elapsed,
+                            "memory": mem_peak,
                             "returncode": r.returncode, "stderr": err_txt}
                 out = _decode_console(r.stdout)
                 if _norm(out) == _norm(expected):
-                    return {"case": idx, "status": "AC", "score": sc, "runtime": elapsed}
+                    return {"case": idx, "status": "AC", "score": sc, "runtime": elapsed,
+                            "memory": mem_peak}
                 return {"case": idx, "status": "WA", "score": 0, "runtime": elapsed,
+                        "memory": mem_peak,
                         "got": out[:300], "expected": expected[:300]}
             except subprocess.TimeoutExpired as e:
                 if _sid and judge_cancelled(_sid):
@@ -552,13 +556,22 @@ def judge(code, lang, cases, scoring="average", job=None):
                 if getattr(e, "memory_exceeded", False):
                     _abort(JudgeResult("MLE", 0, 0,
                                        _mle_text(getattr(e, "memory_peak", 0), mem)))
-                    return {"case": idx, "status": "MLE", "score": 0, "runtime": tl}
+                    return {"case": idx, "status": "MLE", "score": 0, "runtime": tl,
+                            "memory": int(getattr(e, "memory_peak", 0) or 0)}
                 if getattr(e, "anomalies", None):
                     _abort(_sandbox_reject(e.anomalies))
                 cpu_ms = int(getattr(e, "cpu_ms", 0) or 0)
-                return {"case": idx, "status": "TLE", "score": 0, "runtime": cpu_ms or tl}
+                return {"case": idx, "status": "TLE", "score": 0, "runtime": cpu_ms or tl,
+                        "memory": int(getattr(e, "memory_peak", 0) or 0)}
             except Exception as e:
                 return {"case": idx, "status": "RE", "score": 0, "runtime": 0, "error": str(e)}
+
+        def run_one(idx, case):
+            """在结果里补上该测试点的时限 / 空间限制，前端悬浮卡片直接展示。"""
+            r = _run_one(idx, case)
+            r.setdefault("limit_ms", int(case[2]) if len(case) > 2 and case[2] else 1000)
+            r.setdefault("limit_mem", int(case[3]) if len(case) > 3 and case[3] else 256 * MB)
+            return r
 
         if workers <= 1 or len(cases) <= 1:
             results = [run_one(i, c) for i, c in enumerate(cases, 1)]

@@ -243,6 +243,54 @@ def cm_page_assets(extra_js=""):
     """CodeMirror 页面需要的 (extra_head, extra_script)。"""
     return (CDN_CODEMIRROR_CSS + CM_LIGHT_CSS), (CDN_CODEMIRROR_JS + CM_SETUP_JS + extra_js)
 
+# 测试点方块：气泡默认在方块正上方，碰到窗口边缘时横向平移、上方不够高时翻到下方；
+# 触屏没有 hover，点一下方块也能把气泡钉住（再点别处收起）。
+CASE_TIP_JS = r"""<script>
+(function(){
+  var grids = document.querySelectorAll('.case-grid');
+  if(!grids.length) return;
+  function place(box){
+    var tip = box.querySelector('.case-tip');
+    if(!tip) return;
+    box.classList.remove('tip-below');
+    tip.style.marginLeft = '0px';
+    var r = tip.getBoundingClientRect(), pad = 8;
+    if(r.top < pad && box.getBoundingClientRect().top + box.offsetHeight + 9 + r.height
+       < window.innerHeight - pad){
+      box.classList.add('tip-below');
+      r = tip.getBoundingClientRect();
+    }
+    var dx = 0;
+    if(r.left < pad) dx = pad - r.left;
+    else if(r.right > window.innerWidth - pad) dx = (window.innerWidth - pad) - r.right;
+    if(dx) tip.style.marginLeft = Math.round(dx) + 'px';
+  }
+  function close(other){
+    document.querySelectorAll('.case-box.open').forEach(function(x){
+      if(x !== other) x.classList.remove('open');
+    });
+  }
+  Array.prototype.forEach.call(grids, function(g){
+    g.addEventListener('mouseover', function(e){
+      var b = e.target.closest('.case-box'); if(b) place(b);
+    });
+    g.addEventListener('focusin', function(e){
+      var b = e.target.closest('.case-box'); if(b) place(b);
+    });
+    g.addEventListener('click', function(e){
+      var b = e.target.closest('.case-box'); if(!b) return;
+      var was = b.classList.contains('open');
+      close(b);
+      if(was){ b.classList.remove('open'); } else { b.classList.add('open'); place(b); }
+    });
+  });
+  document.addEventListener('click', function(e){
+    if(!e.target.closest || !e.target.closest('.case-box')) close(null);
+  });
+})();
+</script>"""
+
+
 # 普通提交页（/submit 与题目「提交」标签）的初始化：把 id=code 的 textarea 换成编辑器，
 # 语言下拉框变化时同步高亮模式。CodeMirror 会把内容实时写回 textarea，表单照常提交。
 CM_SUBMIT_JS = """<script>
@@ -341,6 +389,52 @@ label{display:block;margin:10px 0 5px;font-weight:600;color:#475569;font-size:14
 .st.MLE{color:#7b1fa2}
 pre.errout{max-height:240px;overflow:auto;white-space:pre-wrap}
 .st.CANCELLED{color:#64748b;background:rgba(100,116,139,.12);border-radius:4px}
+/* ===== 评测记录：洛谷风格测试点方块，详情靠悬浮气泡，不再用长列表 ===== */
+.case-grid{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0 8px}
+.case-box{position:relative;width:106px;height:84px;border-radius:7px;color:#fff;outline:none;
+  background:#7d8896;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:default;
+  box-shadow:0 1px 2px rgba(16,35,63,.18);
+  transition:transform .12s ease,box-shadow .12s ease}
+.case-box:hover,.case-box:focus-visible{transform:translateY(-2px);z-index:9;
+  box-shadow:0 8px 20px rgba(16,35,63,.26)}
+.case-box .cb-id{position:absolute;top:5px;left:8px;font-size:11px;font-weight:600;opacity:.9;
+  font-variant-numeric:tabular-nums}
+.case-box .cb-st{font-size:21px;font-weight:700;letter-spacing:.02em;line-height:1.1;margin-top:11px}
+.case-box .cb-meta{font-size:11px;opacity:.92;margin-top:3px;white-space:nowrap;
+  font-variant-numeric:tabular-nums}
+.case-box.c-AC{background:#2f9e44}
+.case-box.c-WA{background:#e03131}
+.case-box.c-TLE{background:#3b4a7d}
+.case-box.c-MLE{background:#0b7285}
+.case-box.c-RE{background:#8e3ba8}
+.case-box.c-CE{background:#6b7280}
+.case-box.c-OLE{background:#b26a00}
+.case-box.c-SKIP,.case-box.c-CANCELLED,.case-box.c-PENDING{background:#7d8896}
+.case-tip{position:absolute;left:50%;bottom:calc(100% + 9px);width:max-content;max-width:300px;
+  padding:9px 12px;border-radius:8px;background:#10233f;color:#e8eef6;font-size:12px;line-height:1.65;
+  text-align:left;white-space:normal;opacity:0;visibility:hidden;pointer-events:none;z-index:60;
+  transform:translateX(-50%) translateY(3px);box-shadow:0 12px 28px rgba(16,35,63,.3);
+  transition:opacity .12s ease,transform .12s ease}
+.case-tip:after{content:"";position:absolute;left:50%;top:100%;margin-left:-5px;
+  border:5px solid transparent;border-top-color:#10233f}
+.case-box:hover .case-tip,.case-box:focus-visible .case-tip,.case-box.open .case-tip{
+  opacity:1;visibility:visible;transform:translateX(-50%) translateY(0)}
+/* 方块太靠页面上沿时气泡翻到下方 */
+.case-box.tip-below .case-tip{bottom:auto;top:calc(100% + 9px);transform:translateX(-50%) translateY(-3px)}
+.case-box.tip-below:hover .case-tip,.case-box.tip-below:focus-visible .case-tip,
+.case-box.tip-below.open .case-tip{transform:translateX(-50%) translateY(0)}
+.case-box.tip-below .case-tip:after{top:auto;bottom:100%;border-top-color:transparent;
+  border-bottom-color:#10233f}
+.case-tip .ct-t{display:block;font-size:13px;font-weight:700;color:#fff;margin-bottom:3px}
+.case-tip .ct-row{color:#b9c6d6}
+.case-tip .ct-row b{color:#fff;font-variant-numeric:tabular-nums}
+.case-tip code{background:rgba(255,255,255,.14);border:0;color:#fff;padding:1px 5px}
+.case-tip pre{margin:6px 0 0;padding:6px 8px;max-height:150px;overflow:auto;font-size:11px;
+  background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);color:#f1f5f9;
+  white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:560px){.case-box{width:calc(33.333% - 7px);height:76px}
+  .case-tip{max-width:240px}}
 pre{background:#f6f8fa;color:#24292f;padding:13px;border-radius:6px;overflow-x:auto;font-size:13px;line-height:1.5;border:1px solid #e1e6eb}
 /* 行内代码：需要明显底板，和正文区分开 */
 code{background:#eef2f7;color:#b3253f;border:1px solid #e2e8f0;border-radius:4px;padding:1px 5px;font-size:.92em;font-family:'JetBrains Mono',ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}

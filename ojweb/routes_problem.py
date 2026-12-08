@@ -37,6 +37,79 @@ def _attach_ctype(filename):
     return _ATTACH_CTYPE.get(ext, "application/octet-stream")
 
 
+# 方块里的状态只用短码（洛谷风格），太长的映射成短标签
+_CASE_SHORT = {"CANCELLED": "CANCEL", "PENDING": "WAIT"}
+# 气泡标题用的中文说明（core.STATUS_LABELS 里 AC/WA 这些本来就是英文，单看不够清楚）
+_CASE_DESC = {"AC": "答案正确", "WA": "答案错误", "TLE": "运行超时", "MLE": "内存超限",
+              "RE": "运行错误", "CE": "编译错误", "OLE": "输出超限",
+              "CANCELLED": "已中止", "SKIP": "未执行", "PENDING": "评测中"}
+
+
+def _case_mem(n):
+    """内存文本：872.00KB / 1.35MB（与洛谷一致）。"""
+    try:
+        n = int(n or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if n <= 0:
+        return ""
+    if n < 1024:
+        return "%dB" % n
+    if n < 1024 * 1024:
+        return "%.2fKB" % (n / 1024.0)
+    return "%.2fMB" % (n / 1048576.0)
+
+
+def _case_grid_html(detail):
+    """把 detail.results 渲染成方块阵：方块上只有 编号/状态/时间内存，详情全放悬浮气泡。
+
+    以前是每个测试点一个 <h3> 的长列表（有 diff/stderr 时特别长，要一直往下翻），
+    现在信息密度和洛谷一致：一眼看完所有测试点，想知道细节把鼠标挪上去。
+    """
+    results = (detail or {}).get("results") or []
+    if not results:
+        return ""
+    boxes = []
+    for r in results:
+        st = str(r.get("status") or "")
+        idx = r.get("case")
+        short = _CASE_SHORT.get(st, st) or "?"
+        rt = int(r.get("runtime") or 0)
+        mem = _case_mem(r.get("memory"))
+        meta = "%dms" % rt + ("/" + mem if mem else "")
+        rows = ['<div class="ct-row">得分 <b>%s</b> · 用时 <b>%dms</b>%s</div>'
+                % (esc(r.get("score", 0)), rt, (" · 内存 <b>%s</b>" % esc(mem)) if mem else "")]
+        lim = []
+        if r.get("limit_ms"):
+            lim.append("时限 %sms" % int(r["limit_ms"]))
+        if r.get("limit_mem"):
+            lim.append("空间 %s" % (_case_mem(r["limit_mem"]) or "不限"))
+        if lim:
+            rows.append('<div class="ct-row">%s</div>' % " · ".join(esc(x) for x in lim))
+        if r.get("got") is not None:
+            ln, col, exp_s, got_s = _first_diff(r.get("expected", ""), r.get("got", ""))
+            rows.append('<div class="ct-row">第 %d 行第 %d 列：期望 <code>%s</code>，实际 '
+                        '<code>%s</code></div>' % (ln, col, esc(exp_s), esc(got_s)))
+        if r.get("returncode") not in (None, 0):
+            rows.append('<div class="ct-row">退出码 %s</div>' % esc(r["returncode"]))
+        if r.get("stderr"):
+            rows.append('<div class="ct-row">运行时错误：</div><pre>%s</pre>'
+                        % esc(str(r["stderr"])[:800]))
+        desc = _CASE_DESC.get(st) or core.status_text(st)
+        head = "测试点 #%s · %s" % (esc(idx), esc(short))
+        if desc and desc != st:
+            head += "（%s）" % esc(desc)
+        tip = ('<div class="case-tip" role="tooltip"><span class="ct-t">%s</span>%s</div>'
+               % (head, "".join(rows)))
+        boxes.append('<div class="case-box c-%s" tabindex="0" aria-label="测试点 %s %s">'
+                     '<span class="cb-id">#%s</span><span class="cb-st">%s</span>'
+                     '<span class="cb-meta">%s</span>%s</div>'
+                     % (esc(st), esc(idx), esc(short), esc(idx), esc(short), esc(meta), tip))
+    return ('<div class="case-grid">%s</div>'
+            '<p class="meta" style="margin:0 0 6px">把鼠标移到方块上看该测试点的用时 / 内存 / '
+            '首个差异位置；触屏点一下也能展开。</p>' % "".join(boxes))
+
+
 class GetProblemRoutesMixin:
     def _attach_card_html(self, pid, files, editable=False):
         """题目附件卡片：题面页只读展示，编辑页额外带删除按钮与上传表单。"""
@@ -740,17 +813,7 @@ document.getElementById('submitBtn').onclick=function(btn){
                     detail = json.loads(s["detail"]) if s["detail"].startswith("{") else {"text": s["detail"]}
                 except Exception:
                     detail = {"text": s["detail"]}
-                detail_html = ""
-                for r in detail.get("results", []):
-                    extra = ""
-                    if r.get("got") is not None:
-                        line, col, exp_s, got_s = _first_diff(r.get("expected", ""), r.get("got", ""))
-                        extra = (f"<p class='meta'>第 {line} 行第 {col} 列：期望 <code>{esc(exp_s)}</code>，"
-                                 f"实际 <code>{esc(got_s)}</code></p>")
-                    if r.get("stderr"):
-                        extra += ("<p class='meta'>运行时错误信息：</p>"
-                                  f"<pre class='errout'>{esc(r['stderr'])}</pre>")
-                    detail_html += f"""<h3>测试点 {r['case']} · <span class="st {r['status']}">{esc(core.status_text(r['status']))}</span> · {r.get('score',0)}分 · {r.get('runtime',0)}ms</h3>{extra}"""
+                detail_html = _case_grid_html(detail)
                 if detail.get("text"):
                     detail_html += f"<pre>{esc(detail['text'])}</pre>"
             # 从用户文件夹读取代码
@@ -791,5 +854,6 @@ document.getElementById('submitBtn').onclick=function(btn){
 <button class="btn grey sm" type="button" onclick="ojCopyUrl('/result/{s['id']}/code', this)">复制代码</button></div>
 <pre class="code-view">{esc(code_text)}</pre></div>"""
             conn.close()
-            return self.send(200, page("评测结果", body, user, "submissions"))
+            return self.send(200, page("评测结果", body, user, "submissions",
+                                       extra_script=CASE_TIP_JS))
         return False

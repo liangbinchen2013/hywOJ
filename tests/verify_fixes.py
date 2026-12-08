@@ -1184,6 +1184,33 @@ record("V47", "upload limits: data files 1GB, data-import package unlimited",
         "begin_import_50gb": bool(_j_imp.get("ok")),
         "msg_over": _j_g2.get("msg", ""), "consts_ok": _size_consts})
 
+# ===================== V48 评测结果：洛谷式方块 + 悬浮气泡 =====================
+# 旧的「每个测试点一行 <h3>」长列表会把页面拉得很长、还要往下翻；现在方块阵一眼看完，
+# 用时/内存/首个差异/错误信息全塞进 hover 气泡。
+sid_wa, _st_wa, _, _ = submit(u2, P, "print(0)\n")
+_wrow = dbq("SELECT status, detail FROM submissions WHERE id=?", (sid_wa,))
+_wa_st = _wrow[0]["status"] if _wrow else ""
+try:
+    _wd = json.loads(_wrow[0]["detail"]) if _wrow else {}
+except Exception:
+    _wd = {}
+_wres = _wd.get("results") or []
+_r0 = _wres[0] if _wres else {}
+st_ac, body_ac, _ = u1.get("/result/%d" % sid_ac)
+st_wa, body_wa, _ = u1.get("/result/%d" % sid_wa)
+_ui_ok = ('class="case-grid"' in body_ac and "case-box c-AC" in body_ac
+           and 'class="case-tip"' in body_ac and "ct-row" in body_ac
+           and "<h3>测试点 " not in body_ac)
+_wa_tip_ok = ("case-box c-WA" in body_wa and "期望" in body_wa and "实际" in body_wa
+              and "答案错误" in body_wa)
+_detail_ok = ("limit_ms" in _r0 and "limit_mem" in _r0 and "memory" in _r0)
+_js_ok = "tip-below" in body_ac and "case-box" in body_ac      # 气泡定位脚本已随页面注入
+record("V48", "result page shows Luogu-style case squares with hover tooltips (no long list)",
+       st_ac == 200 and st_wa == 200 and _wa_st == "WA" and _ui_ok and _wa_tip_ok
+       and _detail_ok and _js_ok,
+       {"ac_http": st_ac, "wa_status": _wa_st, "squares": _ui_ok, "wa_tip": _wa_tip_ok,
+        "detail_keys": sorted(_r0.keys()), "tip_js": _js_ok})
+
 summary = {"total": len(RESULTS), "pass": sum(1 for r in RESULTS if r["ok"]),           "fail": sum(1 for r in RESULTS if not r["ok"]), "results": RESULTS}
 save("results.json", summary)
 print("\nSUMMARY: %d/%d passed" % (summary["pass"], summary["total"]))
