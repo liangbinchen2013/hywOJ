@@ -17,10 +17,64 @@ from .assets import _first_diff
 from .jobs import *
 
 
+# 附件下载的 Content-Type：只用于让浏览器/系统认出文件类型，下载方式固定是 attachment
+# （不在标签页里渲染），所以 HTML / SVG 之类不会被当成页面执行。
+_ATTACH_CTYPE = {
+    ".pdf": "application/pdf", ".zip": "application/zip", ".rar": "application/vnd.rar",
+    ".7z": "application/x-7z-compressed", ".tar": "application/x-tar",
+    ".gz": "application/gzip", ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8", ".csv": "text/csv; charset=utf-8",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".mp4": "video/mp4", ".mp3": "audio/mpeg", ".json": "application/json",
+    ".cpp": "text/plain; charset=utf-8", ".c": "text/plain; charset=utf-8",
+    ".py": "text/plain; charset=utf-8", ".h": "text/plain; charset=utf-8",
+}
 
+
+def _attach_ctype(filename):
+    ext = os.path.splitext(str(filename or ""))[1].lower()
+    return _ATTACH_CTYPE.get(ext, "application/octet-stream")
 
 
 class GetProblemRoutesMixin:
+    def _attach_card_html(self, pid, files, editable=False):
+        """题目附件卡片：题面页只读展示，编辑页额外带删除按钮与上传表单。"""
+        rows = ""
+        for f in files:
+            note = esc(f.get("note") or "") or "—"
+            act = f'<a class="btn grey sm" href="/problem/{pid}/attach/{f["id"]}">下载</a>'
+            if editable:
+                act += (f' <form class="inline" method="post" action="/problem/{pid}/attach/{f["id"]}/delete" '
+                        f"onsubmit=\"return confirm('删除附件“{esc(f['filename'])}”？')\">"
+                        f'<button class="btn orange sm" type="submit">删除</button></form>')
+            rows += (f'<tr><td><a href="/problem/{pid}/attach/{f["id"]}">{esc(f["filename"])}</a></td>'
+                     f'<td class="meta">{core.human_size(f.get("size"))}</td>'
+                     f'<td class="meta">{note}</td>'
+                     f'<td class="meta">{f.get("downloads") or 0} 次</td>'
+                     f'<td style="white-space:nowrap">{act}</td></tr>')
+        head = "题目附件（上传 / 删除）" if editable else "题目附件"
+        if editable:
+            tip = ("最多 %d 个，单个不超过 %d MB，总量不超过 %d MB；超过 4MB 会自动分片上传，"
+                   "上传后立刻出现在题面页的「附件」卡片里。"
+                   % (core.ATTACH_MAX_COUNT, core.ATTACH_MAX_BYTES // (1024 * 1024),
+                      core.ATTACH_MAX_TOTAL // (1024 * 1024)))
+        else:
+            tip = "附件只提供下载，不会在页面里渲染。"
+        table = (('<table><tr><th>文件</th><th>大小</th><th>说明</th><th>下载量</th><th>操作</th></tr>'
+                  + rows + '</table>') if files else '<p class="meta">暂无附件。</p>')
+        upload = ""
+        if editable:
+            upload = f"""
+<form method="post" action="/problem/{pid}/attach/upload" enctype="multipart/form-data"
+      data-big-upload style="margin-top:12px;border-top:1px dashed #d8e0ea;padding-top:12px">
+<div class="row"><div><label>选择文件</label><input type="file" name="attfile" required></div>
+<div><label>说明（可选，显示在附件列表里）</label>
+<input name="note" maxlength="200" placeholder="如：大样例包 / 题面 PDF / 图片"></div></div>
+<div style="margin-top:10px"><button class="btn blue sm" type="submit">上传附件</button>
+<span class="meta up-status">大文件会自动分片上传</span></div></form>"""
+        return f'<div class="card"><h3>{head}</h3><p class="meta">{tip}</p>{table}{upload}</div>'
+
     def _get_problem(self, path, user, conn, c):
         if path == "/problems":
             q = self.params().get("q", "").strip()
@@ -147,6 +201,22 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
                 return self.send(404, "not found", "text/plain; charset=utf-8")
             return self.send(200, text, "text/plain; charset=utf-8")
 
+        m = re.fullmatch(r"/problem/(\d+)/attach/(\d+)", path)
+        if m:
+            pid, fid = int(m.group(1)), int(m.group(2))
+            conn.close()
+            if not self.visible(user, "problem", pid):
+                # 隐藏题目的附件同样不泄露存在性
+                return self.send(404, "not found", "text/plain; charset=utf-8")
+            row = core.get_problem_file(pid, fid)
+            if not row:
+                return self.send(404, page("404", "<div class='card'>附件不存在或已被删除</div>", user))
+            fpath = core.problem_attach_path(pid, row)
+            if not fpath or not fpath.is_file():
+                return self.send(404, page("404", "<div class='card'>附件文件已丢失，请联系出题人重新上传</div>", user))
+            core.bump_attach_download(fid)
+            return self.send_file(fpath, row["filename"], _attach_ctype(row["filename"]))
+
         if re.fullmatch(r"/problem/\d+", path):
             pid = int(path.split("/")[-1])
             filedata = core.read_problem_files(pid, skip_big=core.DATA_INLINE_LIMIT)
@@ -226,6 +296,9 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
                 main_cards += f'<div class="card"><h3>样例</h3>{sample}</div>'
             if dr:
                 main_cards += f'<div class="card"><h3>数据范围</h3><div class="desc">{core.md_render(dr)}</div></div>'
+            attach_files = core.list_problem_files(pid)
+            if attach_files:
+                main_cards += self._attach_card_html(pid, attach_files, editable=False)
             if not main_cards:
                 main_cards = '<div class="card"><p class="meta">题目暂无描述</p></div>'
             stats = f"""<div class="head-stats"><div><b>{n_sub}</b>提交</div><div><b>{n_ac}</b>通过</div>
@@ -291,9 +364,11 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
                 f'<div class="row"><div><label>输入</label><textarea name="sample_in" rows="3">{esc(s[0])}</textarea></div>'
                 f'<div><label>输出</label><textarea name="sample_out" rows="3">{esc(s[1])}</textarea></div></div></div>'
                 for s in ([x for x in cases if x[5]] or [sample_case]))
+            _msg = (self.params().get("msg") or "").strip()
+            flash = f'<div class="flash">{esc(_msg)}</div>' if _msg else ""
             body = f"""<div class="tabs"><a class="tab" href="/problem/{pid}">题目</a>
 <a class="tab sel" href="/problem/{pid}/edit">编辑题面</a>
-<a class="tab" href="/problem/{pid}/data">测试数据</a></div>
+<a class="tab" href="/problem/{pid}/data">测试数据</a></div>{flash}
 <h1>编辑题目 #{pid}</h1>
 <div class="card"><form method="post" action="/problem/{pid}/edit">
 <label>标题</label><input name="title" value="{esc(meta.get('title',''))}" required>
@@ -306,16 +381,17 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <label>标签（从预设标签库勾选，避免分隔符不统一）</label>
 <div style="background:#f7f9fa;border-radius:6px;padding:12px">{self.tag_checkboxes(meta.get('tags',''))}</div>
 <label class="chk"><input type="checkbox" name="allow_solution" value="1" {'checked' if allow_sol else ''}> 开放题解通道（允许提交本题题解；题库列表会显示 ✓/✗）</label>
-<label>题目背景（可选，展示在题面最上方）</label><textarea name="background" rows="3">{esc(st.get('background',''))}</textarea>
-<label>题目描述（洛谷格式 Markdown）</label><textarea name="description" rows="10">{esc(st.get('description',''))}</textarea>
-<div class="row"><div><label>输入格式</label><textarea name="input_desc" rows="3">{esc(st.get('input_desc',''))}</textarea></div>
-<div><label>输出格式</label><textarea name="output_desc" rows="3">{esc(st.get('output_desc',''))}</textarea></div></div>
-<label>数据范围</label><textarea name="data_range" rows="3">{esc(st.get('data_range',''))}</textarea>
+<label>题目背景（可选，展示在题面最上方）</label><textarea name="background" rows="3" data-md-preview>{esc(st.get('background',''))}</textarea>
+<label>题目描述（洛谷格式 Markdown）</label><textarea name="description" rows="10" data-md-preview>{esc(st.get('description',''))}</textarea>
+<div class="row"><div><label>输入格式</label><textarea name="input_desc" rows="3" data-md-preview>{esc(st.get('input_desc',''))}</textarea></div>
+<div><label>输出格式</label><textarea name="output_desc" rows="3" data-md-preview>{esc(st.get('output_desc',''))}</textarea></div></div>
+<label>数据范围</label><textarea name="data_range" rows="3" data-md-preview>{esc(st.get('data_range',''))}</textarea>
 <label>样例（可添加多组，页面上左右并排展示）</label>
 <div id="sampleRows">{sample_rows}</div>
 <div style="margin-top:6px"><button class="btn blue sm" type="button" onclick="addSample()">+ 添加样例</button></div>
 <div style="margin-top:14px"><button class="btn" type="submit">保存修改</button>
 <a href="/problem/{pid}" class="btn grey">取消</a></div></form></div>
+{self._attach_card_html(pid, core.list_problem_files(pid), editable=True)}
 <div class="card"><h3>提示</h3><p class="meta">题面支持洛谷格式：# 标题、$$跨行公式$$、::::info[标题]{{open}} 折叠框、::cute-table 表格、代码块（<code>```python</code> / <code>```cpp</code> / <code>```cqq</code> 按 IDE 风格高亮）等。测试数据文件在 data/problems/{pid}/data/ 目录，可直接编辑；也可以到「测试数据」页上传 zip 批量覆盖。</p></div>"""
             conn.close()
             return self.send(200, page("编辑题目", body, user, "problems", extra_script=SAMPLE_ROWS_JS))

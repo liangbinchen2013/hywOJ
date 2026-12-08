@@ -16,6 +16,7 @@ from .assets import *
 from .assets import _first_diff
 from .jobs import *
 from .dataimport import import_card_html
+from .snapshot import snapshot_card_html
 
 
 
@@ -57,12 +58,12 @@ class GetAdminRoutesMixin:
 <div style="background:#f7f9fa;border-radius:6px;padding:12px">{self.tag_checkboxes("")}</div>
 <label>计分方式</label><select name="scoring"><option value="average">均分（每题100分平分）</option><option value="custom">自定义（测试数据里指定）</option></select>
 <label class="chk"><input type="checkbox" name="allow_solution" value="1" checked> 开放题解通道（允许提交本题题解；题库列表会显示 ✓/✗）</label>
-<label>题目背景（可选，展示在题面最上方）</label><textarea name="background" rows="3"></textarea>
-<label>题目描述（支持洛谷格式 Markdown 与 $LaTeX$ 公式）</label><textarea name="description" rows="5"></textarea>
-<div class="row"><div><label>输入格式</label><textarea name="input_desc" rows="3"></textarea></div>
-<div><label>输出格式</label><textarea name="output_desc" rows="3"></textarea></div></div>
-<label>数据范围与提示（支持 Markdown 与 LaTeX）</label><textarea name="data_range" rows="3" placeholder="如：$1 \\le n \\le 10^5$"></textarea>
-<label>提示（选填）</label><textarea name="hint" rows="2"></textarea>
+<label>题目背景（可选，展示在题面最上方）</label><textarea name="background" rows="3" data-md-preview></textarea>
+<label>题目描述（支持洛谷格式 Markdown 与 $LaTeX$ 公式）</label><textarea name="description" rows="5" data-md-preview></textarea>
+<div class="row"><div><label>输入格式</label><textarea name="input_desc" rows="3" data-md-preview></textarea></div>
+<div><label>输出格式</label><textarea name="output_desc" rows="3" data-md-preview></textarea></div></div>
+<label>数据范围与提示（支持 Markdown 与 LaTeX）</label><textarea name="data_range" rows="3" placeholder="如：$1 \\le n \\le 10^5$" data-md-preview></textarea>
+<label>提示（选填）</label><textarea name="hint" rows="2" data-md-preview></textarea>
 <label>样例（可添加多组，页面上左右并排展示）</label>
 <div id="sampleRows"><div class="sample-row"><div class="sr-head"><b class="sr-title">样例</b>
 <button class="btn grey sm" type="button" onclick="delSample(this)">删除</button></div>
@@ -82,7 +83,7 @@ class GetAdminRoutesMixin:
                 body = f"""<h1>创建比赛</h1><div class="quota">{quota}{' · 管理权限无限制' if can_admin else ''}</div>
 <div class="card"><form method="post" action="/create_contest">
 <label>比赛名称</label><input name="title" required>
-<label>描述（支持 Markdown）</label><textarea name="description" rows="3" placeholder="支持 Markdown：标题、列表、链接、加粗、公式等"></textarea>
+<label>描述（支持 Markdown）</label><textarea name="description" rows="3" placeholder="支持 Markdown：标题、列表、链接、加粗、公式等" data-md-preview></textarea>
 <div class="row"><div><label>开始时间</label><input name="start_time" value="{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"></div>
 <div><label>结束时间</label><input name="end_time" value="2099-12-31 23:59:59"></div></div>
 {dom_field}
@@ -564,6 +565,8 @@ IP 来自 Cloudflare 隧道 → nginx 还原的真实地址；用户重新登录
             if ip_card:
                 panels.append(("security", "安全", ip_card))
             if is_super:                    # 数据导入只对超管开放（整站覆写，风险最高）
+                panels.append(("snapshot", "保存快照", snapshot_card_html(
+                    self._qget("job"), self._qget("msg"))))
                 panels.append(("import", "数据导入", import_card_html(self._qget("job"))))
 
             keys = [x[0] for x in panels]

@@ -90,7 +90,7 @@ class GetContentRoutesMixin:
 <div id="pidRow" style="display:{('block' if pre_pid.isdigit() else 'none')}"><label>题目编号（题解必填）</label>
 <select name="problem_id" id="problem_id"><option value="0">请选择题目</option>{prob_opts}</select></div>
 {dom_field}
-<label>内容（支持 Markdown 与 LaTeX）</label><textarea name="content" rows="14" placeholder="支持 Markdown：标题、列表、链接、加粗、公式、代码块等"></textarea>
+<label>内容（支持 Markdown 与 LaTeX）</label><textarea name="content" rows="14" placeholder="支持 Markdown：标题、列表、链接、加粗、公式、代码块等" data-md-preview></textarea>
 <p class="meta" style="margin-top:6px">标题与内容均不能为空。代码块加语言标注即可获得 IDE 同款代码框（行号 / 语法高亮 / 复制）：<code>```python</code>、<code>```cpp</code>、<code>```cqq</code> 等；不带标注的代码块保持纯文本。
 <br><b>发布后默认不展示在专栏区</b>：你可以直接把链接分享给别人；想被推荐展示，点文章页的「申请审核」提交工单，审核通过后才会出现在专栏区（题解则出现在题目页）。
 未开放题解通道的题目不能提交题解。用 <code>@用户名</code> 可以通知其他用户。</p>
@@ -128,7 +128,7 @@ class GetContentRoutesMixin:
 <div id="pidRow" style="display:{('block' if a['category']=='solution' else 'none')}"><label>题目编号（题解必填）</label>
 <select name="problem_id"><option value="0">请选择题目</option>{prob_opts}</select></div>
 {dom_field}
-<label>内容（支持 Markdown 与 LaTeX）</label><textarea name="content" rows="14">{esc(a['content'])}</textarea>
+<label>内容（支持 Markdown 与 LaTeX）</label><textarea name="content" rows="14" data-md-preview>{esc(a['content'])}</textarea>
 <p class="meta" style="margin-top:6px">代码块加语言标注即可获得 IDE 同款代码框（行号 / 语法高亮 / 复制）：<code>```python</code>、<code>```cpp</code>、<code>```cqq</code> 等；不带标注的代码块保持纯文本。
 <br><b>改动内容会回到「未审核」状态</b>：改完需要重新点「申请审核」，通过后才会再次出现在专栏区/题目页。</p>
 <div style="margin-top:14px"><button class="btn" type="submit">保存修改</button>
@@ -304,7 +304,7 @@ class GetContentRoutesMixin:
 <label>完善事项</label><select name="improve_item" id="improve_item">{improve_opts}</select>
 <p class="meta">适用于题面修缮、要求配置 / 加强数据、要求配置 / 加强交互逻辑或 SPJ，以及其它题目相关事项；具体说明请写在下方内容里。</p></div>
 <label>标题</label><input name="title" required>
-<label>内容（支持 Markdown 与 LaTeX）</label><textarea name="content" id="content" rows="12" placeholder="请描述清楚你的问题或申请内容"></textarea>
+<label>内容（支持 Markdown 与 LaTeX）</label><textarea name="content" id="content" rows="12" placeholder="请描述清楚你的问题或申请内容" data-md-preview></textarea>
 <p class="meta" style="margin-top:6px">标题与内容均不能为空。用 <b>@用户名</b> 可以让对方收到通知。</p>
 <div style="margin-top:14px"><button class="btn" type="submit">提交</button> <a href="/tickets" class="btn grey">取消</a></div></form></div>
 <script>
@@ -353,7 +353,7 @@ ticketKind(document.getElementById('kindSel').value);
             reply_box = ""
             if user:
                 reply_box = f"""<div class="card"><h3>回复工单</h3><form method="post" action="/ticket/{tid}/reply">
-<textarea name="content" rows="6" placeholder="支持 Markdown，可用 @用户名 通知对方" required></textarea>
+<textarea name="content" rows="6" placeholder="支持 Markdown，可用 @用户名 通知对方" required data-md-preview></textarea>
 <div style="margin-top:10px"><button class="btn" type="submit">回复</button></div></form></div>"""
             perm_info = ""
             if t["kind"] == "perm":
@@ -504,7 +504,7 @@ ticketKind(document.getElementById('kindSel').value);
                 return
             body = f"""<h1>新建题单</h1><div class="card"><form method="post" action="/list/new">
 <label>题单标题</label><input name="title" required placeholder="如：基础 DP 二十题">
-<label>说明（支持 Markdown）</label><textarea name="description" rows="6" placeholder="这份题单的用途、推荐顺序等"></textarea>
+<label>说明（支持 Markdown）</label><textarea name="description" rows="6" placeholder="这份题单的用途、推荐顺序等" data-md-preview></textarea>
 <label>可见性</label><select name="domain">
 <option value="public">公开（所有人可见）</option><option value="hidden">隐藏（仅自己与管理员可见）</option></select>
 <p class="meta" style="margin-top:6px">创建后可在题单页用题号逐题添加。</p>
@@ -544,7 +544,7 @@ ticketKind(document.getElementById('kindSel').value);
 <div class="card"><form method="post" action="/list/{lid}/edit">
 <input type="hidden" name="tab" value="basic">
 <label>题单标题</label><input name="title" value="{esc(l['title'])}" required>
-<label>说明（支持 Markdown）</label><textarea name="description" rows="8">{esc(l['description'] or '')}</textarea>
+<label>说明（支持 Markdown）</label><textarea name="description" rows="8" data-md-preview>{esc(l['description'] or '')}</textarea>
 <label>可见性</label><select name="domain">
 <option value="public" {sel_pub}>公开（所有人可见）</option>
 <option value="hidden" {sel_hid}>隐藏（仅自己与管理员可见）</option></select>

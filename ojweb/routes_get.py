@@ -16,6 +16,7 @@ from .assets import *
 from .assets import _first_diff
 from .jobs import *
 from .dataimport import import_job_snapshot
+from .snapshot import snapshot_job_snapshot, resolve_snapshot_file
 
 
 
@@ -28,6 +29,24 @@ class GetRoutesMixin:
         if path == "/admin/import_status":
             # 导入进度：只读内存状态，不碰数据库（导入正把 data/ 换掉的瞬间也能用）
             return self._json(import_job_snapshot(self._qget("job")))
+        if path == "/admin/snapshot_status":
+            user = self.current_user()
+            if not user or user["uid"] != 1:
+                return self._json({"state": "error", "text": "仅超级管理员可用", "pct": 0}, 403)
+            return self._json(snapshot_job_snapshot(self._qget("job")))
+        if path == "/admin/snapshot_download":
+            user = self.current_user()
+            if not user or user["uid"] != 1:
+                return self.send(403, page("403",
+                    "<div class='card'><h1>无权限</h1><p>只有超级管理员可以下载数据快照。</p></div>", user))
+            got = resolve_snapshot_file(self._qget("job"), self._qget("f"))
+            if not got:
+                return self.send(404, page("快照不存在",
+                    "<div class='card'><h1>快照不存在或还没生成完</h1>"
+                    "<p class='meta'>可能已被清理（服务器只保留最近几份）。</p>"
+                    "<p><a class='btn grey sm' href='/manage?tab=snapshot'>返回保存快照</a></p></div>", user))
+            fpath, fname = got
+            return self.send_file(fpath, fname)
         if path == "/admin/rejudge_status":
             user = self.current_user()
             if not core.has_any_perm(user):

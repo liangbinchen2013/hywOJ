@@ -302,11 +302,27 @@ def fail_stale_pending():
     return n
 
 
+def _avail_mem_mb():
+    """当前可用内存（MB）。Linux 读 /proc/meminfo，其它平台返回 0（未知）。"""
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii", errors="ignore") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
 def judge_workers():
     """并行评测的 worker 数：默认取系统核数的一半（至少 1、最多 8）。
 
     单位是**测试点**而不是整份提交：同一份代码的不同测试点会被分到不同 worker，
     各自在独立的沙箱容器里跑，互不影响。可用 HYWOJ_JUDGE_WORKERS 覆盖。
+
+    还要受可用内存约束：一个 worker 在编译期（g++ 一次能吃掉几百 MB 虚拟内存）
+    和运行期（题目内存上限）都会真占内存。小内存 VPS 上开满并发会把整机 OOM，
+    所以按「每人 600MB」保守估算再压一层。
     """
     env = os.environ.get("HYWOJ_JUDGE_WORKERS", "").strip()
     if env.isdigit() and int(env) > 0:
@@ -315,7 +331,11 @@ def judge_workers():
         n = os.cpu_count() or 2
     except Exception:
         n = 2
-    return max(1, min(8, n // 2))
+    workers = max(1, min(8, n // 2))
+    avail = _avail_mem_mb()
+    if avail:
+        workers = max(1, min(workers, avail // 600))
+    return workers
 
 
 def judge(code, lang, cases, scoring="average", job=None):

@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""hywOJ 核心子模块：数据快照导入（整体覆写 data/）。
+"""hywOJ 核心子模块：数据快照导入 / 导出（整份 data/ 的 zip 包）。
 
-来自 upstream 的「管理面板 · 数据导入」功能，仅超管可用：上传本站导出的 zip 快照，
+导入：来自 upstream 的「管理面板 · 数据导入」功能，仅超管可用：上传本站导出的 zip 快照，
 解压校验后整体替换 data/ 目录；旧数据移到 data_backup_<时间>。
+导出：管理面板「保存 OJ 快照」，把 data/ 打成 hywoj_data_YYYY-MM-DD.zip（结构与导入包一致）。
 """
 import os, re, sqlite3, threading, time, zipfile, shutil
 from pathlib import Path
@@ -215,3 +216,182 @@ def import_data_package(zip_path, progress=None):
     except Exception:
         shutil.rmtree(staging_root, ignore_errors=True)
         raise
+
+
+# ===================== 数据快照导出（打包 data/ 供下载） =====================
+# 管理面板「保存 OJ 快照」用：把 data/ 打成 hywoj_data_YYYY-MM-DD.zip，包内结构
+# 与「数据导入」完全一致（data/oj.db + data/problems/ + data/users/…），
+# 因此同一份包既能在别的服务器上导入，也能直接解压查看。
+SNAPSHOT_DIR = RUN_DIR / "snapshots"
+SNAPSHOT_KEEP = 3                       # 服务器上最多保留几份快照（只保留最近生成的）
+_SQLITE_SIDE = ("oj.db-wal", "oj.db-shm", "oj.db-journal")
+_WIN_BAD = set('<>:"|?*')
+_WIN_RESERVED = ({"con", "prn", "aux", "nul"}
+                 | {"com%d" % i for i in range(1, 10)}
+                 | {"lpt%d" % i for i in range(1, 10)})
+
+
+def snapshot_filename(when=None):
+    """快照文件名：hywoj_data_YYYY-MM-DD.zip（按本地日期）。"""
+    return "hywoj_data_" + time.strftime("%Y-%m-%d", time.localtime(when or time.time())) + ".zip"
+
+
+def _zip_part_ok(name):
+    """单个路径片段能否安全解压到 Windows（用户常把包下载到本地）。"""
+    if not name or name in (".", ".."):
+        return False
+    if any((c in _WIN_BAD) or ord(c) < 32 for c in name):
+        return False
+    if name[-1] in ". ":
+        return False
+    return name.split(".")[0].lower() not in _WIN_RESERVED
+
+
+def _snapshot_entries():
+    """列出要打包的 (磁盘路径, zip 内相对路径, 大小)，顺带记录被跳过的条目。
+
+    目录也会作为条目返回（大小为 0），这样空的 problems/、users/ 以及空的
+    题目/用户子目录都能在包里保留下来 —— 导入端要求 problems/ 必须存在。
+    数据库本体不走普通文件复制（WAL 下直接拷 oj.db 可能少掉已提交事务），
+    由 _backup_db() 用 SQLite 在线备份生成一致副本后单独写进包里。
+    """
+    entries, skipped = [], []
+    if not DATA.exists():
+        return entries, skipped
+    live_db = (DATA / "oj.db").resolve()
+    for root, dirs, files in os.walk(DATA):
+        rootp = Path(root)
+        keep_dirs = []
+        for d in sorted(dirs):
+            if _zip_part_ok(d):
+                keep_dirs.append(d)
+                entries.append((rootp / d, (rootp / d).relative_to(DATA).as_posix() + "/", 0))
+            else:
+                skipped.append((rootp / d).relative_to(DATA).as_posix() + "/")
+        dirs[:] = keep_dirs
+        for fn in sorted(files):
+            p = rootp / fn
+            rel = p.relative_to(DATA).as_posix()
+            if (not _zip_part_ok(fn)) or rel in _SQLITE_SIDE or fn.endswith(".part"):
+                skipped.append(rel)
+                continue
+            try:
+                if p.resolve() == live_db:
+                    continue          # 由在线备份替代，不算跳过
+                sz = p.stat().st_size
+            except OSError:
+                skipped.append(rel)
+                continue
+            entries.append((p, rel, sz))
+    return entries, skipped
+
+
+def _backup_db(dest):
+    """把 data/oj.db 用 SQLite 在线备份成一致副本（可安全覆盖正在写入的库）。"""
+    src_path = DATA / "oj.db"
+    if not src_path.is_file():
+        return 0
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dest.unlink()
+    except OSError:
+        pass
+    src = sqlite3.connect(str(src_path), timeout=30)
+    try:
+        dst = sqlite3.connect(str(dest))
+        try:
+            src.backup(dst)
+            dst.commit()
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    return dest.stat().st_size
+
+
+def build_data_snapshot(zip_path, progress=None):
+    """把 data/ 打包成快照 zip。返回统计 dict；失败抛异常并清掉半成品。"""
+    def say(pct, text):
+        if progress:
+            try:
+                progress(int(pct), str(text))
+            except Exception:
+                pass
+
+    zpath = Path(zip_path)
+    zpath.parent.mkdir(parents=True, exist_ok=True)
+    tmp = zpath.with_name(zpath.name + ".part")
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+
+    say(2, "准备快照…")
+    entries, skipped = _snapshot_entries()
+    total = sum(sz for _, _, sz in entries)
+    db_tmp = SNAPSHOT_DIR / ".oj.db.snapshot"
+    say(5, "备份数据库（在线备份，不影响正常使用）…")
+    try:
+        db_size = _backup_db(db_tmp)
+    except Exception as e:
+        raise ValueError("数据库备份失败：%s" % e)
+
+    done = 0
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            if db_size:
+                zf.write(db_tmp, "data/oj.db")
+            say(8, "打包数据文件…")
+            for idx, (p, rel, sz) in enumerate(entries, 1):
+                zf.write(p, "data/" + rel)
+                done += sz
+                if idx == len(entries) or idx % 20 == 0:
+                    say(8 + 88 * (done / total if total else 1),
+                        "打包中 %d/%d（%.0f MB）" % (idx, len(entries), done / 1048576))
+        os.replace(str(tmp), str(zpath))
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    finally:
+        try:
+            db_tmp.unlink()
+        except OSError:
+            pass
+
+    say(98, "整理快照目录…")
+    prune_snapshots()
+    zip_size = zpath.stat().st_size
+    say(100, "快照已生成")
+    n_dirs = sum(1 for _, rel, _ in entries if rel.endswith("/"))
+    return {"zip_path": str(zpath), "filename": zpath.name,
+            "zip_mb": zip_size / 1048576, "raw_mb": total / 1048576,
+            "db_mb": db_size / 1048576,
+            "files": len(entries) - n_dirs + (1 if db_size else 0),
+            "dirs": n_dirs, "skipped": skipped}
+
+
+def prune_snapshots(keep=SNAPSHOT_KEEP):
+    """只保留最近生成的 N 份快照；顺手清掉超过一天没动过的 .part 残留。"""
+    try:
+        if not SNAPSHOT_DIR.exists():
+            return
+        now = time.time()
+        for p in SNAPSHOT_DIR.iterdir():
+            if p.name.endswith(".part") and now - p.stat().st_mtime > 86400:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        zips = sorted([p for p in SNAPSHOT_DIR.glob("hywoj_data_*.zip") if p.is_file()],
+                      key=lambda x: x.stat().st_mtime, reverse=True)
+        for old in zips[max(0, int(keep)):]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass

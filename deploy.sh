@@ -101,8 +101,15 @@ Restart=always
 RestartSec=3
 User=$(id -un)
 Environment=NO_COLOR=1
-LimitCPU=120
-LimitNPROC=512
+# 注意：这里绝对不要写 LimitCPU / LimitAS / LimitNPROC！
+#   LimitCPU=N 给的是 RLIMIT_CPU：累计 CPU 用满 N 秒就 SIGXCPU 杀进程。本服务是
+#   7x24 常驻的，几分钟就会用满 120 秒，结果就是「部署后服务反复重启、机器被
+#   Restart=always 的复活循环拖死」——这是历史上最容易被误判成「代码把服务器炸了」的坑。
+#   LimitAS 会把 g++/bubblewrap 的虚拟地址空间一起限掉，编译稍大的题就直接失败。
+#   评测子进程的 CPU/内存/进程数已由 oj_sandbox.py 用 rlimit 在容器内单独限制。
+LimitNOFILE=65535
+# 内存兜底：按机器内存的比例设，OOM 时只杀本服务而不拖垮整机（可自行调大）。
+# MemoryMax=80%
 
 [Install]
 WantedBy=multi-user.target

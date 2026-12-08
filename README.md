@@ -15,7 +15,7 @@
 
 | 模块     | 说明                                                                           |
 | ------ | ---------------------------------------------------------------------------- |
-| 题库     | 题目文件化存储（`data/problems/<id>/`），支持标签库（标签内可含单个空格）、难度八档、公开/隐藏域（作者与题管同样可见）、题目背景、多组样例（题面左右并排）、创建后上传 zip 覆盖测试数据 |
+| 题库     | 题目文件化存储（`data/problems/<id>/`），支持标签库（标签内可含单个空格）、难度八档、公开/隐藏域（作者与题管同样可见）、题目背景、多组样例（题面左右并排）、创建后上传 zip 覆盖测试数据、**题目附件**（PDF/大样例包/图片，每题 20 个、单个 64 MB，随题面展示并可下载，自动分片上传） |
 | 评测     | C++14 / Python 3 / ++C(cqq)；按测试点并行（核数一半）、每点独立容器；AC/WA/TLE/**MLE**/OLE/CE/RE，CE 返回编译器报错、RE 返回信号诊断 |
 | 沙箱     | 编译与运行都在 bubblewrap 容器内：独立 namespace、无网络、无特权、只读系统盘；内存看门狗（VmHWM 采样）判 MLE |
 | 比赛     | IOI / OI / ICPC / 洛谷 / AtCoder / Codeforces / IOI 严格 共 7 种赛制，实时榜单、封榜、Hack、VP |
@@ -45,16 +45,28 @@ bash deploy.sh          # 安装 g++ / python3 / bubblewrap，编译 ++C，自�
 python3 oj_server.py    # 默认监听 0.0.0.0:8000，可用 HYWOJ_PORT=9000 改端口
 ```
 
-题目数据 zip 默认单次上传上限 512 MB（`HYWOJ_MAX_UPLOAD_MB` 可调），zip 内单个文件 ≤ 512 MB、
+题目数据 zip 默认单次上传上限 256 MB（`HYWOJ_MAX_UPLOAD_MB` 可调），zip 内单个文件 ≤ 512 MB、
 解压后总量 ≤ 2 GB。浏览器会把超过 4 MB 的包自动切成 4 MB 分片上传（`/upload/begin|chunk|finish`），
 所以即使前面挂了 nginx 或 Cloudflare 这类有单请求体积上限的网关，也能传上百 MB 的数据包；
 nginx 的 `client_max_body_size` 设成不小于 4m 即可正常分片。
+
+单请求的 body 上限很小（普通表单 2 MB、分片 5 MB、未分片的文件直传 32 MB），因为服务端会把
+整个请求体一次性读进内存；大文件必须走分片，否则任何未登录请求都能用 `Content-Length`
+把进程撑爆（小内存机器会直接 OOM）。题目附件（`data/problems/<pid>/attach/`）默认单个 64 MB、
+每题 20 个、总量 256 MB，同样自动分片上传。
 
 `deploy.sh` 也可以生成 systemd 单元，方便常驻：
 
 ```bash
 sudo cp hywoj.service /etc/systemd/system/ && sudo systemctl enable --now hywoj
 ```
+
+> **不要给这个服务设 `LimitCPU=` / `LimitAS=` / `LimitNPROC=`。** `LimitCPU` 是
+> 「进程累计 CPU 秒数」而不是单次任务限时，常驻服务几分钟就会被 `SIGXCPU` 杀掉，
+> 配合 `Restart=always` 表现为「部署完服务反复重启、整机负载飙升」——这是最常见的
+> 「部署后服务器就炸了」事故。`LimitAS` 还会让 g++ / bubblewrap 拿不到虚拟地址。
+> 评测进程的 CPU / 内存 / 进程数由 `oj_sandbox.py` 在容器内用 rlimit 单独限制。
+> 服务启动时也会自检并打印醒目警告。
 
 ### Windows
 

@@ -110,10 +110,137 @@ function ojCMInit(el, opts){
 </script>"""
 
 
+# ---------- Markdown 实时预览 ----------
+# 站内所有「支持 Markdown」的输入框都会带 data-md-preview 属性。这段脚本给每个这样的
+# textarea 挂一个「预览 / 收起预览」按钮，把原文 POST 到 /md_preview 拿回渲染好的 HTML。
+# 渲染在后端复用 core.md_render，所以预览效果和发布后一模一样（含 LaTeX、代码块、表格）。
+# 同样必须用 raw 字符串，理由见上面的 CM_SETUP_JS。
+MD_PREVIEW_JS = r"""<script>
+(function(){
+  function renderMath(root, tries){
+    if(typeof window.renderMathInElement === 'function'){
+      try{
+        window.renderMathInElement(root,{throwOnError:false,delimiters:[
+          {left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false}
+        ]});
+      }catch(e){}
+      return;
+    }
+    tries = (tries || 0) + 1;
+    if(tries <= 25){ setTimeout(function(){ renderMath(root, tries); }, 200); }
+  }
+
+  function paint(el){
+    var st = el._ojPv;
+    if(!st){ return; }
+    var val = el.value == null ? '' : String(el.value);
+    if(st.done && st.lastVal === val){ return; }
+    st.lastVal = val;
+    st.status.textContent = '渲染中…';
+    fetch('/md_preview', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'},
+      body: 'text=' + encodeURIComponent(val)
+    }).then(function(r){
+      return r.text().then(function(t){
+        var j = null;
+        try{ j = JSON.parse(t); }catch(e){}
+        return {status: r.status, data: j};
+      });
+    }).then(function(res){
+      var j = res.data;
+      if(!j || !j.ok){
+        st.done = false;
+        st.lastVal = null;
+        st.status.textContent = (j && j.msg) ? j.msg : ('预览失败（HTTP ' + res.status + '）');
+        return;
+      }
+      st.html.innerHTML = (j.html && j.html.trim()) ? j.html : '<p class="meta">（还没有内容）</p>';
+      st.status.textContent = j.cut
+        ? ('内容过长，只预览前 ' + j.limit + ' 个字符')
+        : '预览效果与发布后一致';
+      st.done = true;
+      renderMath(st.html, 0);
+    }).catch(function(){
+      st.done = false;
+      st.lastVal = null;
+      st.status.textContent = '预览失败：网络错误';
+    });
+  }
+
+  function queue(el){
+    var st = el._ojPv;
+    if(!st || !st.open){ return; }
+    if(st.timer){ clearTimeout(st.timer); }
+    st.timer = setTimeout(function(){ st.timer = null; paint(el); }, 600);
+  }
+
+  function toggle(el){
+    var st = el._ojPv;
+    if(!st){ return; }
+    st.open = !st.open;
+    st.body.hidden = !st.open;
+    st.btn.textContent = st.open ? '收起预览' : '预览';
+    st.btn.className = 'md-pv-toggle' + (st.open ? ' on' : '');
+    st.btn.setAttribute('aria-expanded', st.open ? 'true' : 'false');
+    if(st.open){
+      st.lastVal = null;          /* 打开时强制刷新一次 */
+      paint(el);
+    }
+  }
+
+  function build(el){
+    if(el._ojPv || el.tagName !== 'TEXTAREA'){ return el._ojPv || null; }
+    var wrap = document.createElement('div');
+    wrap.className = 'md-pv';
+    var bar = document.createElement('div');
+    bar.className = 'md-pv-bar';
+    var btn = document.createElement('button');
+    btn.type = 'button';                  /* 千万别提交表单 */
+    btn.className = 'md-pv-toggle';
+    btn.textContent = '预览';
+    btn.setAttribute('aria-expanded', 'false');
+    var status = document.createElement('span');
+    status.className = 'md-pv-status';
+    status.setAttribute('aria-live', 'polite');
+    bar.appendChild(btn);
+    bar.appendChild(status);
+    var body = document.createElement('div');
+    body.className = 'md-pv-body';
+    body.hidden = true;
+    var html = document.createElement('div');
+    html.className = 'desc md-body md-pv-html';
+    body.appendChild(html);
+    wrap.appendChild(bar);
+    wrap.appendChild(body);
+    el.parentNode.insertBefore(wrap, el.nextSibling);
+    el._ojPv = {wrap: wrap, btn: btn, status: status, body: body, html: html,
+                open: false, done: false, lastVal: null, timer: null};
+    btn.addEventListener('click', function(e){ e.preventDefault(); toggle(el); });
+    el.addEventListener('input', function(){ queue(el); });
+    el.addEventListener('change', function(){ queue(el); });
+    return el._ojPv;
+  }
+
+  function initAll(){
+    var list = document.querySelectorAll('textarea[data-md-preview]');
+    for(var i = 0; i < list.length; i++){ build(list[i]); }
+  }
+
+  window.ojMdPreviewInit = initAll;
+  if(document.readyState === 'loading'){
+    document.addEventListener('DOMContentLoaded', initAll);
+  } else {
+    initAll();
+  }
+})();
+</script>"""
+
+
 def cm_page_assets(extra_js=""):
     """CodeMirror 页面需要的 (extra_head, extra_script)。"""
     return (CDN_CODEMIRROR_CSS + CM_LIGHT_CSS), (CDN_CODEMIRROR_JS + CM_SETUP_JS + extra_js)
-
 
 # 普通提交页（/submit 与题目「提交」标签）的初始化：把 id=code 的 textarea 换成编辑器，
 # 语言下拉框变化时同步高亮模式。CodeMirror 会把内容实时写回 textarea，表单照常提交。
@@ -231,6 +358,18 @@ pre code{background:none;border:0;padding:0;color:inherit;font-size:inherit;font
 .cute-table .md-table tr:first-child th{border-top:0}
 .cute-table .md-table tr:last-child td{border-bottom:0}
 .desc{margin:8px 0}
+/* Markdown 实时预览：输入框下方的操作条 + 渲染面板（面板内用 .desc md-body，样式与正文一致） */
+.md-pv{margin:6px 0 2px}
+.md-pv-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.md-pv-toggle{width:auto;background:#f1f5fa;color:#2f6db5;border:1px solid rgba(47,109,181,.22);
+  border-radius:5px;padding:4px 13px;font-size:13px;line-height:1.5;cursor:pointer;font-family:inherit}
+.md-pv-toggle:hover{background:#e4eefb}
+.md-pv-toggle.on{background:#2f6db5;border-color:#2f6db5;color:#fff}
+.md-pv-status{color:#64748b;font-size:12.5px}
+.md-pv-body{margin-top:8px;border:1px dashed rgba(47,109,181,.30);border-radius:8px;
+  background:#fbfdff;padding:2px 16px;max-height:520px;overflow:auto}
+.md-pv-body[hidden]{display:none}
+.md-pv-html{min-height:16px;word-break:break-word}
 .card-head{display:flex;align-items:center;gap:10px;justify-content:space-between;margin-bottom:8px}
 .card-head h3{margin:0}
 pre.code-view{max-height:600px;overflow:auto;white-space:pre}
@@ -784,6 +923,10 @@ CHUNK_UPLOAD_JS = """<script>
       var hid = document.createElement('input');
       hid.type = 'hidden'; hid.name = 'upload_token'; hid.value = token;
       form.appendChild(hid);
+      // 分片上传没有 multipart 头，把原始文件名单独带上（附件等功能要用）
+      var fname = document.createElement('input');
+      fname.type = 'hidden'; fname.name = 'upload_name'; fname.value = (f.name || '');
+      form.appendChild(fname);
       say(form, '上传完成（' + mb(f.size) + '），正在提交…');
       form.submit();
     } catch (e) {
@@ -796,7 +939,9 @@ CHUNK_UPLOAD_JS = """<script>
     for (var k = 0; k < forms.length; k++) {
       (function(form){
         form.addEventListener('submit', function(ev){
-          var fi = form.querySelector('input[type=file][name=datafile]');
+          // 优先取约定名 datafile，其它表单（如题目附件）用第一个 file 输入
+          var fi = form.querySelector('input[type=file][name=datafile]')
+                   || form.querySelector('input[type=file]');
           var big = fi && fi.files && fi.files.length && fi.files[0].size > CHUNK;
           if (!big) {                                    // 小文件：普通表单提交
             if (!ask(form)) { ev.preventDefault(); }
@@ -1010,7 +1155,7 @@ def page(title, body, user=None, active="", extra_head="", extra_script="", rail
 <form class="topsearch" action="/problems" method="get">
 <input name="q" placeholder="搜索题目 / 编号 / 标签" aria-label="搜索">
 </form>%s</header>
-<div class="%s">%s<main class="main">%s</main>%s</div>%s%s%s
+<div class="%s">%s<main class="main">%s</main>%s</div>%s%s%s%s
 <script>
 document.addEventListener('click',function(e){
   if(e.target.closest('.side')||e.target.closest('.menu-btn')) return;
@@ -1040,7 +1185,8 @@ function __renderMath(){
 if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',__renderMath);}
 else{__renderMath();}
 </script></body></html>""" % (esc(title), CDN_KATEX_CSS, extra_head, CSS, body_class, user_html,
-                              shell_cls, side, body, rail_html, CDN_KATEX_JS, CQQ_SCRIPT, extra_script)
+                              shell_cls, side, body, rail_html, CDN_KATEX_JS, CQQ_SCRIPT,
+                              MD_PREVIEW_JS, extra_script)
 def redirect(loc):
     return ("", [("Location", loc)])
 

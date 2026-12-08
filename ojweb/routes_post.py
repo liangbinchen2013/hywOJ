@@ -16,6 +16,7 @@ from .assets import *
 from .jobs import *
 from .state import _UPLOADS, _UPLOAD_LOCK, _RUN_LOCK, _RUN_LAST
 from .dataimport import IMPORT_CONFIRM_WORD, _IMPORT_JOBS, _IMPORT_JOBS_LOCK, _run_import_job
+from .snapshot import start_snapshot_job, snapshot_busy
 
 
 
@@ -38,6 +39,10 @@ class PostRoutesMixin:
             if core.IMPORT_FLAG.is_set():
                 return self.send(409, page("正在导入",
                     '<div class="err">已有一个导入任务在进行，请等它结束后再试。</div>' + back, user))
+            if snapshot_busy():
+                return self.send(409, page("正在生成快照",
+                    '<div class="err">正在生成数据快照，请等它结束（通常一两分钟）再导入，'
+                    '否则会把正在打包的数据换掉。</div>' + back, user))
             word = (p.get("confirm", "") or "").strip()
             if word != IMPORT_CONFIRM_WORD:
                 return self.send(400, page("导入未开始",
@@ -79,6 +84,42 @@ class PostRoutesMixin:
             threading.Thread(target=_run_import_job, args=(job_id, Path(src)),
                              daemon=True).start()
             return self.send(303, "", headers=[("Location", f"/manage?tab=import&job={job_id}")])
+
+        # ===================== 保存 OJ 快照（仅超管）：后台打包 data/ 后下载 =====================
+        if path == "/admin/snapshot":
+            if not user:
+                return self.send(403, page("请先登录",
+                    '<div class="card"><h1>请先登录</h1><p><a href="/login">去登录</a></p></div>', None))
+            if user["uid"] != 1:
+                return self.send(403, page("403",
+                    '<div class="card"><h1>无权限</h1><p>只有超级管理员可以保存数据快照。</p></div>', user))
+            job_id, err = start_snapshot_job()
+            if not job_id:
+                return self.send(409, page("快照未开始",
+                    f'<div class="err">{esc(err)}</div>'
+                    '<div class="card"><a class="btn grey" href="/manage?tab=snapshot">返回保存快照</a></div>',
+                    user))
+            return self.send(303, "", headers=[("Location", f"/manage?tab=snapshot&job={job_id}")])
+
+        # ===================== Markdown 实时预览：把编辑器里的原文渲染成「发布后的样子」 =====================
+        # 站内所有支持 Markdown 的输入框都带 data-md-preview，前端点「预览」时把原文 POST 过来，
+        # 这里复用与正式展示完全相同的 core.md_render，保证预览 = 发布后的效果。
+        if path == "/md_preview":
+            if not user:
+                return self._json({"ok": False, "msg": "请先登录后再预览"}, 403)
+            p = self.params()
+            text = p.get("text", "")
+            if not isinstance(text, str):
+                text = "" if text is None else str(text)
+            limit = MD_PREVIEW_MAX_CHARS
+            cut = len(text) > limit
+            if cut:
+                text = text[:limit]
+            try:
+                rendered = core.md_render(text)
+            except Exception as e:
+                return self._json({"ok": False, "msg": "渲染失败：%s" % e}, 200)
+            return self._json({"ok": True, "html": rendered, "cut": cut, "limit": limit}, 200)
 
         # ===================== 分片上传（大 zip 穿越 Cloudflare 单请求上限） =====================
         if path in ("/upload/begin", "/upload/chunk", "/upload/finish", "/upload/abort"):
@@ -801,6 +842,51 @@ class PostRoutesMixin:
                              time_limit=cfg.get("time_limit", 1000),
                              memory_limit=cfg.get("memory_limit", 256 * core.MB))
             return self.send(303, "", headers=[("Location", f"/problem/{pid}/data")])
+
+        # ===================== 题目附件（上传 / 删除，仅出题人与管理员） =====================
+        m = re.fullmatch(r"/problem/(\d+)/attach/upload", path)
+        if m:
+            pid = int(m.group(1))
+            got = core.read_problem_text(pid)
+            if not got:
+                return self.send(404, page("404", "<div class='card'>题目不存在</div>", user))
+            if not self.visible(user, "problem", pid):
+                return self.hidden_404(user, "题目")
+            owner = (got[0] or {}).get("owner_uid", 0)
+            if not user or (not core.has_perm(user, "problem") and user["uid"] != owner):
+                return self.send(403, page("403", "<div class='card'>只有出题人或管理员可以上传附件</div>", user))
+            p = self.params()
+            tok = (p.get("upload_token") or "").strip()
+            if tok:
+                data, up_err = self._take_upload(tok, user["uid"])
+                if up_err:
+                    return self.send(400, page("上传失败", f"<div class='err'>{esc(up_err)}</div>"
+                                                          f"<div class='card'><a class='btn grey' href='/problem/{pid}/edit'>返回编辑页</a></div>", user))
+                fname = (p.get("upload_name") or "").strip() or "attachment.bin"
+            else:
+                data = self._parse_upload("attfile")
+                fname = ((getattr(self, "_upload_names", None) or {}).get("attfile") or "").strip()
+                if not fname:
+                    fname = "attachment.bin"
+            ok, msg, _row = core.add_problem_file(pid, fname, data or b"",
+                                                  note=p.get("note", ""), uid=user["uid"])
+            return self.send(303, "", headers=[("Location",
+                            f"/problem/{pid}/edit?msg=" + urllib.parse.quote(msg))])
+
+        m = re.fullmatch(r"/problem/(\d+)/attach/(\d+)/delete", path)
+        if m:
+            pid, fid = int(m.group(1)), int(m.group(2))
+            got = core.read_problem_text(pid)
+            if not got:
+                return self.send(404, page("404", "<div class='card'>题目不存在</div>", user))
+            if not self.visible(user, "problem", pid):
+                return self.hidden_404(user, "题目")
+            owner = (got[0] or {}).get("owner_uid", 0)
+            if not user or (not core.has_perm(user, "problem") and user["uid"] != owner):
+                return self.send(403, page("403", "<div class='card'>只有出题人或管理员可以删除附件</div>", user))
+            ok, msg = core.delete_problem_file(pid, fid)
+            return self.send(303, "", headers=[("Location",
+                            f"/problem/{pid}/edit?msg=" + urllib.parse.quote(msg))])
 
         # 题目创建后仍可上传 zip：覆盖全部正式测试点，样例保留
         m = re.fullmatch(r"/problem/(\d+)/data/upload", path)

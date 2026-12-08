@@ -98,7 +98,7 @@ class GetSiteRoutesMixin:
 {notice_opt}<option value="academic">学术版（其他问题）</option><option value="problem">题目版（绑定题号）</option></select>
 <div id="pidRow" style="display:none"><label>题目编号</label><select name="problem_id">{opts}</select></div>
 <label>标题</label><input name="title" required>
-<label>内容（支持 Markdown）</label><textarea name="content" rows="10" placeholder="支持 Markdown；用 @用户名 可以让对方收到通知" required></textarea>
+<label>内容（支持 Markdown）</label><textarea name="content" rows="10" placeholder="支持 Markdown；用 @用户名 可以让对方收到通知" required data-md-preview></textarea>
 <div style="margin-top:14px"><button class="btn" type="submit">发布</button>
 <a href="/discuss" class="btn grey">取消</a></div></form></div>"""
             conn.close()
@@ -131,7 +131,7 @@ class GetSiteRoutesMixin:
                                   f'<a href="/tickets/new?kind=perm">提交权限变更工单申请解除 →</a></div>')
                 else:
                     reply_form = (f"""<div class="card"><h3>回复</h3><form method="post" action="/discuss/{pid}/reply">
-<textarea name="content" rows="4" placeholder="支持 Markdown，可用 @用户名 通知对方" required></textarea>
+<textarea name="content" rows="4" placeholder="支持 Markdown，可用 @用户名 通知对方" required data-md-preview></textarea>
 <div style="margin-top:10px"><button class="btn" type="submit">回复</button></div></form></div>""")
             body = f"""<div class="tabs"><a class="tab" href="/discuss">← 返回讨论区</a></div>
 <div class="card">{tag}<h1>{esc(post['title'])}</h1>

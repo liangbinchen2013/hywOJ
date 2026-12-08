@@ -118,7 +118,7 @@ class GetContestRoutesMixin:
             body = f"""<h1>编辑比赛 #{cid}</h1>
 <div class="card"><form method="post" action="/contest/{cid}/edit">
 <label>比赛名称</label><input name="title" value="{esc(ct['title'])}" required>
-<label>描述（支持 Markdown）</label><textarea name="description" rows="4">{esc(ct['description'])}</textarea>
+<label>描述（支持 Markdown）</label><textarea name="description" rows="4" data-md-preview>{esc(ct['description'])}</textarea>
 <div class="row"><div><label>开始时间</label><input name="start_time" value="{esc(ct['start_time'])}"></div>
 <div><label>结束时间</label><input name="end_time" value="{esc(ct['end_time'])}"></div></div>
 {dom_field}

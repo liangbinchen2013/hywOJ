@@ -921,3 +921,175 @@ def delete_contest(cid):
     return True, "已删除比赛，相关提交已转为普通提交"
 
 
+
+
+# ===================== 题目附件 =====================
+# 题面里常需要附带 PDF、大样例包、图片、可执行示例等「不方便塞进 Markdown」的文件。
+# 设计取舍：
+#   * 文件落在 data/problems/<pid>/attach/ 下，与测试数据（data/）完全隔离，
+#     评测只会读 data/，附件不会影响判题，导出数据包时会一起打包。
+#   * 磁盘名用随机串（stored），展示名（filename）单独存库：既避免重名覆盖、
+#     中文/特殊字符在不同文件系统上的坑，也避免有人通过文件名穿越目录。
+#   * 只做下载（Content-Disposition: attachment），不在浏览器里直接解析，
+#     所以上传 HTML/SVG 也不会变成存储型 XSS。
+ATTACH_SUBDIR = "attach"
+ATTACH_MAX_BYTES = 64 * 1024 * 1024        # 单个附件上限 64MB
+ATTACH_MAX_COUNT = 20                      # 每题最多 20 个附件
+ATTACH_MAX_TOTAL = 256 * 1024 * 1024       # 每题附件总大小上限 256MB
+ATTACH_NAME_MAX = 120                      # 展示文件名最大字符数
+_WIN_BAD_CHARS = set('<>:"/' + chr(92) + "|?*")
+_WIN_RESERVED = ({"con", "prn", "aux", "nul"}
+                 | {"com%d" % i for i in range(1, 10)}
+                 | {"lpt%d" % i for i in range(1, 10)})
+
+
+def safe_attach_name(name):
+    """把用户给的文件名清理成一个能安全落盘、也能安全显示的展示名。
+
+    只保留 basename（去掉任何路径）、去掉控制字符与 Windows 非法字符、
+    去掉首尾的点和空格、避开 Windows 保留名，最后限长（尽量保住扩展名）。
+    """
+    raw = str(name or "").replace("\\", "/").split("/")[-1]
+    raw = "".join(ch for ch in raw if ord(ch) >= 32 and ch not in _WIN_BAD_CHARS)
+    raw = raw.strip().strip(".")
+    if not raw:
+        return "attachment"
+    if raw.split(".")[0].strip().lower() in _WIN_RESERVED:
+        raw = "_" + raw
+    if len(raw) > ATTACH_NAME_MAX:
+        stem, dot, ext = raw.rpartition(".")
+        if dot and 0 < len(ext) <= 12:
+            keep = ATTACH_NAME_MAX - len(ext) - 1
+            raw = (stem[:max(1, keep)] + "." + ext)
+        else:
+            raw = raw[:ATTACH_NAME_MAX]
+    return raw or "attachment"
+
+
+def problem_attach_dir(pid):
+    d = problem_dir(int(pid)) / ATTACH_SUBDIR
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def list_problem_files(pid):
+    """某题的全部附件（按上传时间排序），返回 dict 列表。"""
+    conn = db()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM problem_files WHERE problem_id=? ORDER BY id", (int(pid),)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_problem_file(pid, fid):
+    conn = db()
+    try:
+        r = conn.execute("SELECT * FROM problem_files WHERE id=? AND problem_id=?",
+                         (int(fid), int(pid))).fetchone()
+        return dict(r) if r else None
+    finally:
+        conn.close()
+
+
+def problem_attach_path(pid, row):
+    """附件的磁盘路径；同时校验它确实落在 attach/ 目录内（防穿越）。"""
+    base = (problem_dir(int(pid)) / ATTACH_SUBDIR).resolve()
+    p = (base / str(row["stored"])).resolve()
+    if str(p.parent) != str(base):
+        return None
+    return p
+
+
+def add_problem_file(pid, filename, data, note="", uid=0):
+    """保存一个附件。返回 (ok, msg, row)。
+
+    校验：非空、≤64MB、数量 ≤20、总量 ≤256MB；磁盘名随机，展示名清理后存库。
+    """
+    pid = int(pid)
+    if not data:
+        return False, "附件内容为空", None
+    if len(data) > ATTACH_MAX_BYTES:
+        return False, "单个附件不能超过 %d MB" % (ATTACH_MAX_BYTES // (1024 * 1024)), None
+    name = safe_attach_name(filename)
+    note = _norm_text(str(note or ""))[:200]
+    conn = db()
+    try:
+        n, total = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(size),0) FROM problem_files WHERE problem_id=?",
+            (pid,)).fetchone()
+        if int(n) >= ATTACH_MAX_COUNT:
+            return False, "每道题最多 %d 个附件，请先删除一些再传" % ATTACH_MAX_COUNT, None
+        if int(total) + len(data) > ATTACH_MAX_TOTAL:
+            return False, ("本题附件总大小不能超过 %d MB（已用 %.1f MB）"
+                           % (ATTACH_MAX_TOTAL // (1024 * 1024), total / 1048576.0)), None
+        ext = ""
+        m = re.search(r"(\.[A-Za-z0-9]{1,12})$", name)
+        if m:
+            ext = m.group(1).lower()
+        d = problem_attach_dir(pid)
+        stored = secrets.token_hex(10) + ext
+        dest = d / stored
+        try:
+            dest.write_bytes(data)
+        except OSError as e:
+            return False, "写入附件失败：%s" % e, None
+        digest = hashlib.sha256(data).hexdigest()
+        cur = conn.execute(
+            "INSERT INTO problem_files(problem_id,filename,stored,size,sha256,note,uploaded_by)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (pid, name, stored, len(data), digest, note, int(uid or 0)))
+        conn.commit()
+        row = dict(conn.execute("SELECT * FROM problem_files WHERE id=?",
+                                (cur.lastrowid,)).fetchone())
+        return True, "已上传附件：%s（%.1f MB）" % (name, len(data) / 1048576.0), row
+    except sqlite3.Error as e:
+        return False, "保存附件失败：%s" % e, None
+    finally:
+        conn.close()
+
+
+def delete_problem_file(pid, fid):
+    """删除附件：先删库记录再删文件（文件删失败不影响记录一致性）。"""
+    row = get_problem_file(pid, fid)
+    if not row:
+        return False, "附件不存在"
+    conn = db()
+    try:
+        conn.execute("DELETE FROM problem_files WHERE id=?", (int(fid),))
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        p = problem_attach_path(pid, row)
+        if p and p.is_file():
+            p.unlink()
+    except OSError:
+        pass
+    return True, "已删除附件：%s" % row["filename"]
+
+
+def bump_attach_download(fid):
+    """附件下载计数（失败不影响下载）。"""
+    try:
+        conn = db()
+        conn.execute("UPDATE problem_files SET downloads=COALESCE(downloads,0)+1 WHERE id=?",
+                     (int(fid),))
+        conn.commit()
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
+def human_size(n):
+    """把字节数变成 12.3 MB / 987 KB 这样的短文本。"""
+    try:
+        n = float(n or 0)
+    except (TypeError, ValueError):
+        n = 0
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+    return "%.1f GB" % n

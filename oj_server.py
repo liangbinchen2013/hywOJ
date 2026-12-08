@@ -27,6 +27,17 @@ del _n, _v, _types, _impl
 def main():
     core.init_db()
     core.seed_demo()
+    # 部署体检：systemd 里误设 LimitCPU / LimitAS 会把常驻服务反复杀掉，
+    # 从外面看就是「部署完服务器就炸了」。这里尽量自救，救不了就大声提示。
+    try:
+        for _name, _soft, _hard, _hint in core.check_process_limits():
+            print("\n" + "=" * 72, flush=True)
+            print("[部署警告] 检测到资源限制 %s = %s（硬上限 %s）" % (_name, _soft, _hard),
+                  flush=True)
+            print("            %s" % _hint, flush=True)
+            print("=" * 72 + "\n", flush=True)
+    except Exception as _e:
+        print("[部署警告] 资源限制自检失败：%s" % _e, flush=True)
     # 上次运行残留的分片上传临时文件（进程重启后 token 已失效，直接清空）
     try:
         shutil.rmtree(upload_dir(), ignore_errors=True)
@@ -48,8 +59,8 @@ def main():
     if _stale:
         print("[judge] 已把 %d 条上次中断的「评测中」记录标记为已中止" % _stale, flush=True)
     threading.Thread(target=_rating_daemon, args=(60,), daemon=True).start()
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"hywOJ v2 running on http://0.0.0.0:{PORT}", flush=True)
+    srv = BoundedHTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"hywOJ v2 running on http://0.0.0.0:{PORT}（并发请求上限 {srv.max_conn}）", flush=True)
     srv.serve_forever()
 
 
