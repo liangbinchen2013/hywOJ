@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""hywOJ Web 子模块：管理面板「保存 OJ 快照」（仅超管）。
+"""hywOJ Web 子模块：管理面板「保存 OJ 快照」（需要「备份服务器数据」权限）。
 
 点一下把整个 data/ 打包成 hywoj_data_YYYY-MM-DD.zip（包内结构与「数据导入」一致），
 文件先落在服务器 run/snapshots/，再让浏览器下载到本地。

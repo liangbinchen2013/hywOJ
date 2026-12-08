@@ -137,9 +137,15 @@ class PostRoutesMixin:
                     total = 0
                 if total <= 0:
                     return self._json({"ok": False, "msg": "文件大小无效"})
-                if total > MAX_UPLOAD_BYTES:
-                    return self._json({"ok": False,
-                                       "msg": f"文件 {total / 1048576:.1f} MB 超过上限 {MAX_UPLOAD_MB} MB"})
+                # 数据导入（整站快照）默认不限制；题目数据/附件按 MAX_UPLOAD_MB 卡。
+                kind = (p.get("kind") or "").strip()
+                limit = upload_limit_bytes(kind)
+                if limit and total > limit:
+                    # 四舍五入后可能都显示成「1.0 GB」，超过一点点时补上精确字节数
+                    msg = f"文件 {human_size(total)} 超过上限 {human_size(limit)}"
+                    if human_size(total) == human_size(limit):
+                        msg += f"（上限 {limit} 字节，本次 {total} 字节）"
+                    return self._json({"ok": False, "msg": msg})
                 purge_uploads()
                 with _UPLOAD_LOCK:
                     mine = [t for t, r in _UPLOADS.items() if r["uid"] == user["uid"]]
@@ -861,8 +867,10 @@ class PostRoutesMixin:
                 return self.send(403, page("403", "<div class='card'>只有出题人或管理员可以上传附件</div>", user))
             p = self.params()
             tok = (p.get("upload_token") or "").strip()
+            src_path, data = None, None
             if tok:
-                data, up_err = self._take_upload(tok, user["uid"])
+                # 大附件走分片：传上来的是临时文件，直接流式拷进去，不读内存
+                src_path, up_err = self._take_upload_file(tok, user["uid"])
                 if up_err:
                     return self.send(400, page("上传失败", f"<div class='err'>{esc(up_err)}</div>"
                                                           f"<div class='card'><a class='btn grey' href='/problem/{pid}/edit'>返回编辑页</a></div>", user))
@@ -872,8 +880,16 @@ class PostRoutesMixin:
                 fname = ((getattr(self, "_upload_names", None) or {}).get("attfile") or "").strip()
                 if not fname:
                     fname = "attachment.bin"
-            ok, msg, _row = core.add_problem_file(pid, fname, data or b"",
-                                                  note=p.get("note", ""), uid=user["uid"])
+            try:
+                ok, msg, _row = core.add_problem_file(pid, fname, data if data is not None else b"",
+                                                      note=p.get("note", ""), uid=user["uid"],
+                                                      src_path=src_path)
+            finally:
+                if src_path:
+                    try:
+                        os.unlink(src_path)
+                    except OSError:
+                        pass
             return self.send(303, "", headers=[("Location",
                             f"/problem/{pid}/edit?msg=" + urllib.parse.quote(msg))])
 
@@ -905,24 +921,32 @@ class PostRoutesMixin:
                 return self.send(403, page("403", "<div class='card'>无权限</div>", user))
             meta, st, cfg = got
             p = self.params()                   # 读完 body（分片上传时只有一个 token 字段）
-            zip_data = b""
+            zip_src, zip_data = None, b""
             tok = p.get("upload_token", "")
             if tok:
-                zip_data, up_err = self._take_upload(tok, user["uid"])
+                # 1GB 级的包必须走「临时文件路径」，读进内存会直接把进程撑爆
+                zip_src, up_err = self._take_upload_file(tok, user["uid"])
                 if up_err:
                     return self._data_msg(pid, "上传失败：" + up_err)
             else:
                 zip_data = self._parse_upload() or b""
-            if not zip_data:
+            if not zip_src and not zip_data:
                 return self._data_msg(pid, "没有收到 zip 文件，请重新选择")
             tl = int(cfg.get("time_limit", 1000) or 1000)
             ml = int(cfg.get("memory_limit", 256 * core.MB) or 256 * core.MB)
             n_samples = core.sample_count(pid)
             # 流式解压落盘：1GB 级别的数据包也不会把内存打满（样例文件原地保留）
-            n_tests, err = core.import_zip_cases(
-                pid, zip_data, time_limit=tl, memory_limit=ml,
-                scoring=cfg.get("scoring", "average"),
-                is_admin=core.has_perm(user, "problem"))
+            try:
+                n_tests, err = core.import_zip_cases(
+                    pid, zip_src or zip_data, time_limit=tl, memory_limit=ml,
+                    scoring=cfg.get("scoring", "average"),
+                    is_admin=core.has_perm(user, "problem"))
+            finally:
+                if zip_src:
+                    try:
+                        os.unlink(zip_src)
+                    except OSError:
+                        pass
             if err:
                 return self._data_msg(pid, "上传失败：" + err)
             return self._data_msg(pid, f"已用压缩包覆盖 {n_tests} 个测试点（保留 {n_samples} 组样例）")
@@ -975,10 +999,10 @@ class PostRoutesMixin:
             tags_str = core.normalize_tag_string(",".join(getattr(self, "_multi", {}).get("tags", [])))
             # 数据包来源：优先用分片上传拼好的临时文件（浏览器把大 zip 切块传上来），
             # 否则读常规 multipart 单请求上传
-            zip_data = b""
+            zip_src, zip_data = None, b""
             tok = p.get("upload_token", "")
             if tok:
-                zip_data, up_err = self._take_upload(tok, user["uid"])
+                zip_src, up_err = self._take_upload_file(tok, user["uid"])
                 if up_err:
                     return self.send(400, page("错误", f"<div class='err'>{esc(up_err)}</div>"
                                                          "<div class='card'><a href='/create_problem'>返回重试</a></div>", user))
@@ -1035,10 +1059,17 @@ class PostRoutesMixin:
             config = {"time_limit": tl, "memory_limit": ml, "scoring": scoring}
             core.set_problem_allow_solution(pid, "allow_solution" in p)
             core.write_problem_files(pid, meta, statement, config, samples)
-            if zip_data:
-                n_tests, zerr = core.import_zip_cases(
-                    pid, zip_data, time_limit=tl, memory_limit=ml, scoring=scoring,
-                    is_admin=core.has_perm(user, "problem"))
+            if zip_src or zip_data:
+                try:
+                    n_tests, zerr = core.import_zip_cases(
+                        pid, zip_src or zip_data, time_limit=tl, memory_limit=ml, scoring=scoring,
+                        is_admin=core.has_perm(user, "problem"))
+                finally:
+                    if zip_src:
+                        try:
+                            os.unlink(zip_src)
+                        except OSError:
+                            pass
                 if zerr:
                     core.delete_problem(pid)      # 回滚，别留半成品
                     return self.send(400, page("错误", f"<div class='err'>{esc(zerr)}</div>"

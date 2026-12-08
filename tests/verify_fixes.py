@@ -564,8 +564,8 @@ record("V27", "P3-6 invalid contest time rejected", st == 400
 readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
 srv = (open(os.path.join(ROOT, "oj_server.py"), encoding="utf-8").read()
        + open(os.path.join(ROOT, "ojweb", "state.py"), encoding="utf-8").read())
-ok_readme = ("256 MB" in readme) and ("4 MB" in readme) and ("4m" in readme)
-ok_code = ('"HYWOJ_MAX_UPLOAD_MB", "256"' in srv) and ("CHUNK_SIZE = 4 * 1024 * 1024" in srv)
+ok_readme = ("1 GB" in readme) and ("4 MB" in readme) and ("4m" in readme)
+ok_code = ('"HYWOJ_MAX_UPLOAD_MB", "1024"' in srv) and ("CHUNK_SIZE = 4 * 1024 * 1024" in srv)
 record("V28", "P3-4 README upload/chunk values match code", ok_readme and ok_code,
        {"readme": ok_readme, "code": ok_code})
 
@@ -793,7 +793,7 @@ src_state = open(os.path.join(ROOT, "ojweb", "state.py"), encoding="utf-8").read
 src_srv = open(os.path.join(ROOT, "oj_server.py"), encoding="utf-8").read()
 body_ok = ("413" in big_create and "413" in big_chunk and "413" in big_form
            and "413" not in ok_chunk)
-limits_ok = ('HYWOJ_MAX_UPLOAD_MB", "256"' in src_state)
+limits_ok = ('HYWOJ_MAX_UPLOAD_MB", "1024"' in src_state)
 bounded_ok = ("class BoundedHTTPServer" in src_base and "BoundedHTTPServer((" in src_srv
               and "timeout = 120" in src_base)
 deploy_txt = ""
@@ -1139,6 +1139,34 @@ record("V46", "backup/grant perms are delegable by super admin but never re-dele
         "can_grant_normal": can_grant_normal, "no_second_grant": no_second_grant,
         "no_self_grant": no_self_grant, "super_grants": super_grants,
         "snapshot_ui": snap_ok, "status": status_ok, "import_blocked": import_blocked})
+
+# ===================== V47 上传体积：数据文件 1GB / 数据导入不限 =====================
+_GB = 1024 ** 3
+
+
+def _begin_upload(total, kind="data"):
+    """只做 /upload/begin（不真传），拿到 token 立刻 abort，不留临时文件。"""
+    st, body, _ = admin.post("/upload/begin", {"total": str(total), "kind": kind})
+    try:
+        j = json.loads(body)
+    except Exception:
+        j = {}
+    if j.get("token"):
+        admin.post("/upload/abort?token=" + urllib.parse.quote(j["token"]), {})
+    return st, j
+
+
+_st_g1, _j_g1 = _begin_upload(_GB)                    # 正好 1GB：允许
+_st_g2, _j_g2 = _begin_upload(_GB + 1)                # 多 1 字节：拒绝
+_st_imp, _j_imp = _begin_upload(50 * _GB, kind="import")   # 导入包：不限
+_size_consts = (core_root.CASE_MAX_FILE == _GB and core_root.CASE_MAX_TOTAL == 0
+                and core_root.ATTACH_MAX_BYTES == _GB and core_root.ATTACH_MAX_TOTAL == 0
+                and core_root.IMPORT_MAX_UNZIP == 0)
+record("V47", "upload limits: data files 1GB, data-import package unlimited",
+       bool(_j_g1.get("ok")) and not _j_g2.get("ok") and bool(_j_imp.get("ok")) and _size_consts,
+       {"begin_1gb": bool(_j_g1.get("ok")), "begin_1gb_plus_1": bool(_j_g2.get("ok")),
+        "begin_import_50gb": bool(_j_imp.get("ok")),
+        "msg_over": _j_g2.get("msg", ""), "consts_ok": _size_consts})
 
 summary = {"total": len(RESULTS), "pass": sum(1 for r in RESULTS if r["ok"]),           "fail": sum(1 for r in RESULTS if not r["ok"]), "results": RESULTS}
 save("results.json", summary)

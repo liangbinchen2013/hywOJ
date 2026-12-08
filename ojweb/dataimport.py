@@ -87,8 +87,9 @@ _IMPORT_CARD_BODY = """<div class="card"><h2>数据导入（整体覆写）</h2>
 <button class="btn red" type="submit">开始导入并覆写</button>
 <span class="up-status meta"></span></div>
 </form>
-<p class="meta" style="margin-top:6px">超过 4 MB 的包会自动分片上传（每片 4 MB、失败自动重试），
-总大小受 <code>HYWOJ_MAX_UPLOAD_MB</code> 限制（当前 __MAXMB__ MB）。</p>
+<p class="meta" style="margin-top:6px">选中文件即自动分片上传（每片 4 MB、失败自动重试），
+总大小 __MAXTXT__；解压后总量也不设上限（按服务器磁盘剩余空间）。
+需要限制时可用 <code>HYWOJ_IMPORT_MAX_MB</code> / <code>HYWOJ_IMPORT_MAX_GB</code> 收紧。</p>
 </div>"""
 
 _IMPORT_JOB_CARD = """<div class="card"><h2>导入进度</h2>
@@ -125,7 +126,9 @@ _IMPORT_JOB_CARD = """<div class="card"><h2>导入进度</h2>
 
 
 def import_card_html(job_id=""):
-    body = _IMPORT_CARD_BODY.replace("__MAXMB__", str(MAX_UPLOAD_MB))
+    maxtxt = ("不限大小" if not IMPORT_MAX_UPLOAD_BYTES
+              else "上限 " + human_size(IMPORT_MAX_UPLOAD_BYTES))
+    body = _IMPORT_CARD_BODY.replace("__MAXTXT__", maxtxt)
     job_id = str(job_id or "").strip()
     if job_id:
         body += _IMPORT_JOB_CARD.replace("__JOB__", esc(job_id))

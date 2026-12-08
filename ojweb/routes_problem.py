@@ -55,10 +55,13 @@ class GetProblemRoutesMixin:
                      f'<td style="white-space:nowrap">{act}</td></tr>')
         head = "题目附件（上传 / 删除）" if editable else "题目附件"
         if editable:
-            tip = ("最多 %d 个，单个不超过 %d MB，总量不超过 %d MB；超过 4MB 会自动分片上传，"
+            tip = ("单个不超过 %s%s；选中文件即自动分片上传，"
                    "上传后立刻出现在题面页的「附件」卡片里。"
-                   % (core.ATTACH_MAX_COUNT, core.ATTACH_MAX_BYTES // (1024 * 1024),
-                      core.ATTACH_MAX_TOTAL // (1024 * 1024)))
+                   % (human_size(core.ATTACH_MAX_BYTES) if core.ATTACH_MAX_BYTES else "不限大小",
+                      ("，最多 %d 个" % core.ATTACH_MAX_COUNT) if core.ATTACH_MAX_COUNT else "",
+                      )
+                   + ("，本题附件总量不限。" if not core.ATTACH_MAX_TOTAL
+                      else "，总量不超过 %s。" % human_size(core.ATTACH_MAX_TOTAL)))
         else:
             tip = "附件只提供下载，不会在页面里渲染。"
         table = (('<table><tr><th>文件</th><th>大小</th><th>说明</th><th>下载量</th><th>操作</th></tr>'
@@ -466,8 +469,8 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
 <label>测试数据压缩包（zip，内含 1.in/1.out、2.in/2.out… 成对文件，也支持 .ans）</label>
 <input type="file" name="datafile" accept=".zip" required>
 <div class="up-status meta" style="margin-top:6px"></div>
-<p class="meta" style="margin-top:6px">上限 {MAX_UPLOAD_MB} MB；超过 {CHUNK_SIZE // (1024 * 1024)} MB 会自动分片上传，公网（经 Cloudflare）也能传。
-单个文件 ≤ 512 MB、解压后总量 ≤ 2 GB。
+<p class="meta" style="margin-top:6px">数据包上限 {human_size(MAX_UPLOAD_BYTES)}；选中文件即自动分片上传（每片 {CHUNK_SIZE // (1024 * 1024)} MB），公网（经 Cloudflare）也能传。
+{case_limit_text()}。
 会删除现有全部正式测试点并替换为压缩包里的数据；样例不受影响（可在下方单独维护）。</p>
 <div style="margin-top:10px"><button class="btn blue" type="submit">上传并覆盖</button></div></form></div>
 {cards}

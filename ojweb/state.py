@@ -17,10 +17,44 @@ import oj_core as core
 
 BASE = Path(__file__).resolve().parent.parent   # ojweb/ 的上一级才是仓库根
 PORT = int(os.environ.get("HYWOJ_PORT", "8000"))
-# 「分片上传」允许的总大小（题目数据 zip、数据导入包等）。nginx 的
+# 「分片上传」允许的总大小（题目数据 zip、题目附件等）。nginx 的
 # client_max_body_size 必须 ≥ 单片大小；用环境变量 HYWOJ_MAX_UPLOAD_MB 调整。
-MAX_UPLOAD_MB = max(1, int(os.environ.get("HYWOJ_MAX_UPLOAD_MB", "256")))
+# 默认 1 GB：单个测试数据包 / 单个附件够大，同时仍挡住误传几个 G 的包。
+MAX_UPLOAD_MB = max(1, int(os.environ.get("HYWOJ_MAX_UPLOAD_MB", "1024")))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+# 「数据导入」（整站服务器数据快照包）默认不限制大小：包大小取决于服务器上已有多少
+# 数据，写死上限只会让「自己的数据导不回去」。0 = 不限制，可用 HYWOJ_IMPORT_MAX_MB 收紧。
+IMPORT_MAX_UPLOAD_MB = max(0, int(os.environ.get("HYWOJ_IMPORT_MAX_MB", "0") or 0))
+IMPORT_MAX_UPLOAD_BYTES = IMPORT_MAX_UPLOAD_MB * 1024 * 1024      # 0 = 不限
+
+
+def upload_limit_bytes(kind=""):
+    """按上传用途返回分片总大小上限（字节，0 = 不限制）。"""
+    if kind == "import":
+        return IMPORT_MAX_UPLOAD_BYTES
+    return MAX_UPLOAD_BYTES
+
+
+def human_size(n):
+    """人类可读的大小：1536 → '1.5 GB'。"""
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return str(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%.0f %s" % (n, unit)) if unit in ("B", "KB") else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+    return "%.1f TB" % n
+
+
+def case_limit_text():
+    """测试数据体积上限的一句话说明（0 表示不限），供页面直接插入。"""
+    f = ("单个测试点文件 ≤ " + human_size(core.CASE_MAX_FILE)) if core.CASE_MAX_FILE \
+        else "单个测试点文件不限大小"
+    t = ("解压后总量不限（按服务器磁盘剩余空间）" if not core.CASE_MAX_TOTAL
+         else "解压后总量 ≤ " + human_size(core.CASE_MAX_TOTAL))
+    return f + "，" + t
 # 非上传类 POST 的请求体上限：在鉴权/解析之前就按 Content-Length 拒绝，
 # 避免未登录用户用超大 body 把服务内存打满（历史问题：/login 可被 512MB 打爆）。
 #
@@ -49,7 +83,7 @@ STATIC_CACHE_SECONDS = 7 * 24 * 3600
 ASSET_CACHE_SECONDS = 365 * 24 * 3600
 
 # 分片上传：浏览器把大 zip 切片后逐片 POST，单片远小于 Cloudflare Quick Tunnel 的
-# ~100MB 单请求上限，因此公网也能传超过 100MB 的数据包（总大小仍受 MAX_UPLOAD_MB 约束）。
+# ~100MB 单请求上限，因此公网也能传超过 100MB 的数据包（总大小仍受 upload_limit_bytes 约束）。
 UPLOAD_TTL = 2 * 3600          # 未消费的分片临时文件保留时长（秒）
 UPLOAD_MAX_ACTIVE = 3          # 同一用户同时进行中的上传数上限
 _UPLOADS = {}                  # token -> {uid, path, total, got, chunks, ts}

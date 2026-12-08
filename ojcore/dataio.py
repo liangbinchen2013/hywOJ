@@ -19,7 +19,9 @@ from . import contests as _contests
 # 数据库、题目数据、用户目录一次到位，旧数据整体移到 data_backup_<时间> 备份。
 # 导入期间 IMPORT_FLAG 置位，服务端会临时挡掉其它请求，避免读到半套数据。
 IMPORT_FLAG = threading.Event()
-IMPORT_MAX_UNZIP = int(os.environ.get("HYWOJ_IMPORT_MAX_GB", "20") or 20) * GB   # 解压后总量上限
+# 解压后总量上限（GB），0 = 不限制：整站数据包有多大取决于服务器上原有数据量，
+# 写死上限只会让「自己的数据导不回去」。需要收紧时设 HYWOJ_IMPORT_MAX_GB。
+IMPORT_MAX_UNZIP = int(os.environ.get("HYWOJ_IMPORT_MAX_GB", "0") or 0) * GB
 IMPORT_MAX_FILES = int(os.environ.get("HYWOJ_IMPORT_MAX_FILES", "300000") or 300000)
 IMPORT_REQUIRED_TABLES = ("users", "problems", "submissions")
 IMPORT_KEEP_BACKUPS = 1          # 保留几份旧的 data_backup_*（0 = 不保留）
@@ -139,7 +141,7 @@ def import_data_package(zip_path, progress=None):
         if not members:
             raise ValueError("压缩包里没有任何数据文件")
         total = sum(i.file_size for i, _ in members)
-        if total > IMPORT_MAX_UNZIP:
+        if IMPORT_MAX_UNZIP and total > IMPORT_MAX_UNZIP:
             raise ValueError(f"解压后约 {total / GB:.2f} GB，超过上限 {IMPORT_MAX_UNZIP / GB:.0f} GB")
         if len(members) > IMPORT_MAX_FILES:
             raise ValueError(f"文件数 {len(members)} 超过上限 {IMPORT_MAX_FILES}")

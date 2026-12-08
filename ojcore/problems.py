@@ -11,11 +11,20 @@ class _ZipTooLarge(Exception):
     """zip 解压体积超限（zip 炸弹防护）。"""
 
 
+# 测试数据体积上限：0 = 不限制。
+#   HYWOJ_CASE_MAX_MB        单个 .in/.out 文件上限（默认 1024 MB = 1 GB）
+#   HYWOJ_CASE_TOTAL_MAX_MB  一个 zip 解压后的总量上限（默认 0 = 不限，按磁盘剩余空间）
+CASE_MAX_FILE = int(os.environ.get("HYWOJ_CASE_MAX_MB", "1024") or 0) * MB
+CASE_MAX_TOTAL = int(os.environ.get("HYWOJ_CASE_TOTAL_MAX_MB", "0") or 0) * MB
+CASE_MAX_COUNT = int(os.environ.get("HYWOJ_CASE_MAX_COUNT", "4000") or 0)   # 0 = 不限
+
+
 def _read_zip_member(zf, info, max_file, budget):
     """分块读取一个 zip 成员，同时限制单文件大小与总解压量。
 
     zipfile 的 file_size 来自中央目录，可被恶意伪造；这里按实际读出的字节
     逐块扣预算，读到一半超限就中止，避免把虚拟机内存打满。
+    max_file / budget[0] 为 0 表示不限制（总解压量交由磁盘剩余空间兜底）。
     """
     buf = bytearray()
     name = Path(info.filename).name
@@ -24,12 +33,13 @@ def _read_zip_member(zf, info, max_file, budget):
             chunk = f.read(1 << 18)
             if not chunk:
                 break
-            if len(buf) + len(chunk) > max_file:
+            if max_file and len(buf) + len(chunk) > max_file:
                 raise _ZipTooLarge(f"单个文件超过 {max_file // MB} MB：{name}")
-            if len(chunk) > budget[0]:
+            if budget[0] and len(chunk) > budget[0]:
                 raise _ZipTooLarge(f"解压后总大小超过 {budget[1] // MB} MB，请拆分测试数据")
             buf += chunk
-            budget[0] -= len(chunk)
+            if budget[0]:
+                budget[0] -= len(chunk)
     return bytes(buf)
 
 
@@ -38,16 +48,16 @@ def parse_zip(data_bytes, max_total_ms=60000, max_single_mem=GB, is_admin=False)
     cases: [(input, output, time_limit, memory_limit, score), ...]
     支持 1.in/1.out, *.in/*.ans，按编号排序
     """
-    max_file = 512 * MB        # 单个 .in/.out 上限
-    max_total = 1024 * MB      # 解压后总量上限（测试点内容最终都要进内存供评测）
-    max_count = 2000           # 文件数量上限
+    max_file = CASE_MAX_FILE   # 单个 .in/.out 上限（0 = 不限）
+    max_total = CASE_MAX_TOTAL  # 解压后总量上限（0 = 不限）
+    max_count = CASE_MAX_COUNT  # 文件数量上限（0 = 不限）
     tmpdir = Path(tempfile.mkdtemp(prefix="zip_", dir=str(RUN_DIR)))
     try:
         zpath = tmpdir / "data.zip"
         zpath.write_bytes(data_bytes)
         with zipfile.ZipFile(zpath) as zf:
             infos = [i for i in zf.infolist() if not i.is_dir()]
-            if len(infos) > max_count:
+            if max_count and len(infos) > max_count:
                 return None, f"压缩包里文件过多（{len(infos)} 个，上限 {max_count}）"
             budget = [max_total, max_total]
             ins, outs = {}, {}
@@ -92,8 +102,12 @@ def import_zip_cases(pid, data_bytes, time_limit=1000, memory_limit=None, scorin
     几十个 20MB 的测试点展开后是 1GB 级别，parse_zip 会全塞进内存（曾把服务打挂），
     这里边解压边落盘，内存占用只跟单个文件有关。
 
+    data_bytes 可以是 bytes（小包），也可以是已经落在磁盘上的临时文件路径
+    （str / Path，分片上传拼好的 .part）——1GB 级的包必须走路径，否则光读进来就 OOM。
+
     返回 (测试点数量, 错误信息)
     """
+    from_path = isinstance(data_bytes, (str, Path))
     d = problem_dir(pid)
     p, cfg = _load_case_cfg(pid)
     if cfg is None:
@@ -101,15 +115,20 @@ def import_zip_cases(pid, data_bytes, time_limit=1000, memory_limit=None, scorin
     pdir = d / "data"
     pdir.mkdir(parents=True, exist_ok=True)
     nsample = sum(1 for t in cfg if t.get("is_sample"))
-    max_file, max_total, max_count = 512 * MB, 2048 * MB, 4000
+    max_file, max_total, max_count = CASE_MAX_FILE, CASE_MAX_TOTAL, CASE_MAX_COUNT
     tmpdir = Path(tempfile.mkdtemp(prefix="zipi_", dir=str(RUN_DIR)))
     try:
-        zpath = tmpdir / "data.zip"
-        zpath.write_bytes(data_bytes)
-        del data_bytes
+        if from_path:
+            zpath = Path(data_bytes)
+            if not zpath.is_file():
+                return 0, "上传的临时文件已不存在，请重新上传"
+        else:
+            zpath = tmpdir / "data.zip"
+            zpath.write_bytes(data_bytes)
+            del data_bytes
         with zipfile.ZipFile(zpath) as zf:
             infos = [i for i in zf.infolist() if not i.is_dir()]
-            if len(infos) > max_count:
+            if max_count and len(infos) > max_count:
                 return 0, f"压缩包里文件过多（{len(infos)} 个，上限 {max_count}）"
             groups = {}
             for info in infos:
@@ -143,9 +162,9 @@ def import_zip_cases(pid, data_bytes, time_limit=1000, memory_limit=None, scorin
                                 break
                             written += len(chunk)
                             total += len(chunk)
-                            if written > max_file:
+                            if max_file and written > max_file:
                                 return 0, f"单个文件超过 {max_file // MB} MB：{info.filename}"
-                            if total > max_total:
+                            if max_total and total > max_total:
                                 return 0, f"解压后总量超过 {max_total // MB} MB，请拆分测试数据"
                             dst.write(chunk)
             n = len(order)
@@ -933,9 +952,13 @@ def delete_contest(cid):
 #   * 只做下载（Content-Disposition: attachment），不在浏览器里直接解析，
 #     所以上传 HTML/SVG 也不会变成存储型 XSS。
 ATTACH_SUBDIR = "attach"
-ATTACH_MAX_BYTES = 64 * 1024 * 1024        # 单个附件上限 64MB
-ATTACH_MAX_COUNT = 20                      # 每题最多 20 个附件
-ATTACH_MAX_TOTAL = 256 * 1024 * 1024       # 每题附件总大小上限 256MB
+# 上限都可调，0 = 不限制。
+#   HYWOJ_ATTACH_MAX_MB        单个附件上限（默认 1024 MB = 1 GB）
+#   HYWOJ_ATTACH_MAX_COUNT     每题附件个数上限（默认 20）
+#   HYWOJ_ATTACH_TOTAL_MAX_MB  每题附件总大小上限（默认 0 = 不限）
+ATTACH_MAX_BYTES = int(os.environ.get("HYWOJ_ATTACH_MAX_MB", "1024") or 0) * MB
+ATTACH_MAX_COUNT = int(os.environ.get("HYWOJ_ATTACH_MAX_COUNT", "20") or 0)
+ATTACH_MAX_TOTAL = int(os.environ.get("HYWOJ_ATTACH_TOTAL_MAX_MB", "0") or 0) * MB  # 0 = 不限
 ATTACH_NAME_MAX = 120                      # 展示文件名最大字符数
 _WIN_BAD_CHARS = set('<>:"/' + chr(92) + "|?*")
 _WIN_RESERVED = ({"con", "prn", "aux", "nul"}
@@ -1002,16 +1025,39 @@ def problem_attach_path(pid, row):
     return p
 
 
-def add_problem_file(pid, filename, data, note="", uid=0):
+def _sha256_path(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def add_problem_file(pid, filename, data=None, note="", uid=0, src_path=None):
     """保存一个附件。返回 (ok, msg, row)。
 
-    校验：非空、≤64MB、数量 ≤20、总量 ≤256MB；磁盘名随机，展示名清理后存库。
+    data 为 bytes；也可以给 src_path（分片上传拼好的临时文件），走流式拷贝，
+    这样 1GB 级的附件不会整个读进内存。
+
+    校验：非空、单个 ≤1GB（可调）、个数 ≤20、总量不限（均可调）；磁盘名随机，展示名清理后存库。
     """
     pid = int(pid)
-    if not data:
-        return False, "附件内容为空", None
-    if len(data) > ATTACH_MAX_BYTES:
-        return False, "单个附件不能超过 %d MB" % (ATTACH_MAX_BYTES // (1024 * 1024)), None
+    if src_path is not None:
+        try:
+            size = os.path.getsize(src_path)
+        except OSError as e:
+            return False, "读取上传内容失败：%s" % e, None
+        if size <= 0:
+            return False, "附件内容为空", None
+    else:
+        if not data:
+            return False, "附件内容为空", None
+        size = len(data)
+    if ATTACH_MAX_BYTES and size > ATTACH_MAX_BYTES:
+        return False, "单个附件不能超过 " + human_size(ATTACH_MAX_BYTES), None
     name = safe_attach_name(filename)
     note = _norm_text(str(note or ""))[:200]
     conn = db()
@@ -1019,11 +1065,11 @@ def add_problem_file(pid, filename, data, note="", uid=0):
         n, total = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(size),0) FROM problem_files WHERE problem_id=?",
             (pid,)).fetchone()
-        if int(n) >= ATTACH_MAX_COUNT:
+        if ATTACH_MAX_COUNT and int(n) >= ATTACH_MAX_COUNT:
             return False, "每道题最多 %d 个附件，请先删除一些再传" % ATTACH_MAX_COUNT, None
-        if int(total) + len(data) > ATTACH_MAX_TOTAL:
-            return False, ("本题附件总大小不能超过 %d MB（已用 %.1f MB）"
-                           % (ATTACH_MAX_TOTAL // (1024 * 1024), total / 1048576.0)), None
+        if ATTACH_MAX_TOTAL and int(total) + size > ATTACH_MAX_TOTAL:
+            return False, ("本题附件总大小不能超过 %s（已用 %.1f MB）"
+                           % (human_size(ATTACH_MAX_TOTAL), total / 1048576.0)), None
         ext = ""
         m = re.search(r"(\.[A-Za-z0-9]{1,12})$", name)
         if m:
@@ -1032,18 +1078,22 @@ def add_problem_file(pid, filename, data, note="", uid=0):
         stored = secrets.token_hex(10) + ext
         dest = d / stored
         try:
-            dest.write_bytes(data)
+            if src_path is not None:
+                shutil.copyfile(src_path, dest)
+                digest = _sha256_path(dest)
+            else:
+                dest.write_bytes(data)
+                digest = hashlib.sha256(data).hexdigest()
         except OSError as e:
             return False, "写入附件失败：%s" % e, None
-        digest = hashlib.sha256(data).hexdigest()
         cur = conn.execute(
             "INSERT INTO problem_files(problem_id,filename,stored,size,sha256,note,uploaded_by)"
             " VALUES(?,?,?,?,?,?,?)",
-            (pid, name, stored, len(data), digest, note, int(uid or 0)))
+            (pid, name, stored, size, digest, note, int(uid or 0)))
         conn.commit()
         row = dict(conn.execute("SELECT * FROM problem_files WHERE id=?",
                                 (cur.lastrowid,)).fetchone())
-        return True, "已上传附件：%s（%.1f MB）" % (name, len(data) / 1048576.0), row
+        return True, "已上传附件：%s（%s）" % (name, human_size(size)), row
     except sqlite3.Error as e:
         return False, "保存附件失败：%s" % e, None
     finally:

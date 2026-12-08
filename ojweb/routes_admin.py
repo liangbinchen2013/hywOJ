@@ -72,8 +72,8 @@ class GetAdminRoutesMixin:
 <div style="margin-top:6px"><button class="btn blue sm" type="button" onclick="addSample()">+ 添加样例</button></div>
 <label>测试数据压缩包（zip，内含 1.in/1.out 等成对文件）</label><input type="file" name="datafile" accept=".zip">
 <div class="up-status meta" style="margin-top:6px"></div>
-<p class="meta" style="margin-top:6px">上限 {MAX_UPLOAD_MB} MB；超过 {CHUNK_SIZE // (1024 * 1024)} MB 会自动分片上传，公网（经 Cloudflare 隧道）也能传。
-单个测试点文件 ≤ 512 MB、解压后总量 ≤ 2 GB。创建后仍可在「测试数据」页继续上传覆盖。默认时限 1s / 256MiB。普通用户：单题所有测试点总时限 ≤ 60s，单个测试点空间 ≤ 1GiB。单位以 1024 为基。</p>
+<p class="meta" style="margin-top:6px">数据包上限 {human_size(MAX_UPLOAD_BYTES)}；选中文件即自动分片上传（每片 {CHUNK_SIZE // (1024 * 1024)} MB），公网（经 Cloudflare 隧道）也能传。
+{case_limit_text()}。创建后仍可在「测试数据」页继续上传覆盖。默认时限 1s / 256MiB。普通用户：单题所有测试点总时限 ≤ 60s，单个测试点空间 ≤ 1GiB。单位以 1024 为基。</p>
 <div style="margin-top:14px"><button class="btn" type="submit">创建题目</button></div></form></div>"""
             else:
                 n = c.execute("SELECT COUNT(*) FROM contests WHERE owner_uid=?", (user["uid"],)).fetchone()[0]

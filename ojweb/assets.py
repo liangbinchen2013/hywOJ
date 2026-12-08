@@ -888,11 +888,14 @@ CHUNK_UPLOAD_JS = """<script>
     if (!ask(form)) { return; }
     var f = fi.files[0];
     fi.disabled = true;                                  // 防止重复提交，同时不再随表单再发一遍
+    // 上传用途：数据导入（整站快照）不限大小，其余（题目数据 / 附件）按上限卡
+    var act = form.getAttribute('action') || '';
+    var kind = (act.indexOf('/admin/import_data') >= 0) ? 'import' : 'data';
     say(form, '准备上传 ' + mb(f.size) + '…');
     try {
       var r = await fetch('/upload/begin', {method:'POST', credentials:'same-origin',
         headers:{'Content-Type':'application/x-www-form-urlencoded'},
-        body:'total=' + encodeURIComponent(f.size)});
+        body:'total=' + encodeURIComponent(f.size) + '&kind=' + encodeURIComponent(kind)});
       var j = await jget(r);
       if (!j.ok) { throw new Error(j.msg || '初始化失败'); }
       var token = j.token, size = j.chunk || CHUNK;
