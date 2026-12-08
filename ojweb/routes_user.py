@@ -63,6 +63,7 @@ class GetUserRoutesMixin:
 <dt>用户名</dt><dd>{esc(user['username'])}</dd><dt>UID</dt><dd>{user['uid']}</dd>
 <dt>Rating</dt><dd>{self.rating_badge(user.get('rating'))}</dd></dl>
 <div class="side-links"><a href="/user/{user['uid']}">我的主页</a>
+<a href="/messages">我的私信</a><a href="/blocks">黑名单</a>
 <a href="/notifications">通知中心</a></div></div></aside></div>"""
             conn.close()
             return self.send(200, page("账号设置", body, user, ""))
@@ -105,11 +106,16 @@ class GetUserRoutesMixin:
                              f'该账号因违规被处罚，信用分降至 <b class="credit-low">{credit}</b>/100，'
                              f'咕值中的基础信用项归零。原因：{esc(u.get("cheat_reason") or "未填写")}'
                              f' · {esc(u.get("cheated_at") or "")}。如有异议可通过工单申诉。</p>')
+            pm_actions = ""
+            if user and not is_self:
+                pm_actions = ('<div class="btnline" style="margin-top:10px">'
+                              f'<a class="btn blue sm" href="/messages/new?uid={uid}">发私信</a>'
+                              f'{self._block_action(uid, core.is_blocked(user["uid"], uid))}</div>')
             header = f"""<div class="card"><h1>UID {u['uid']} · {self.shown(u)}</h1>
 <p class="meta">注册于 {u['created_at']} · Rating {self.rating_badge(u.get('rating'))}
 （最高 {u.get('rating_max') or 1500}） · 信用分 <b class="{credit_cls}">{credit}</b>/100 · 估值
 <b class="{gz['level']['class']}">{gz['total']} · {gz['level']['name']}</b></p>
-{banned_txt}{cheat_txt}<p>提交 {mine} 次 · AC {ac} 次 · 出题 {np} 道 · 办赛 {nc} 场 · 计分比赛 {len(history)} 场 · <a href="/submissions?uid={uid}">查看提交 →</a></p></div>"""
+{banned_txt}{cheat_txt}<p>提交 {mine} 次 · AC {ac} 次 · 出题 {np} 道 · 办赛 {nc} 场 · 计分比赛 {len(history)} 场 · <a href="/submissions?uid={uid}">查看提交 →</a></p>{pm_actions}</div>"""
             if tab == "practice":
                 from datetime import date, timedelta
                 daily, passed = core.practice_stats(uid, 180)

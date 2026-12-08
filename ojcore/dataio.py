@@ -88,7 +88,8 @@ def _validate_snapshot_db(db_file):
             raise ValueError("包内 oj.db 缺少关键表：" + "、".join(missing))
         counts = {}
         for t in ("users", "problems", "submissions", "problem_lists", "tickets",
-                  "discussions", "articles", "contests"):
+                  "discussions", "articles", "contests", "private_conversations",
+                  "private_messages", "user_blocks"):
             if t in tables:
                 try:
                     counts[t] = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]

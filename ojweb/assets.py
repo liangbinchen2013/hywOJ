@@ -929,7 +929,8 @@ def _right_rail(user):
                  % (info.get("rating", 1500), info.get("credit", 100)))
         links = ('<div class="links"><a href="/submissions">我的提交</a>'
                  '<a href="/articles?uid=%s">我的专栏</a><a href="/tickets">我的工单</a>'
-                 '<a href="/notifications">通知</a><a href="/settings">设置</a></div>' % user["uid"])
+                 '<a href="/messages">私信</a><a href="/notifications">通知</a>'
+                 '<a href="/settings">设置</a></div>' % user["uid"])
         user_card = '<div class="rcard"><h4>我的</h4>' + head + links + '</div>'
     else:
         user_card = ('<div class="rcard"><h4>还没有登录</h4>'
@@ -961,6 +962,8 @@ def page(title, body, user=None, active="", extra_head="", extra_script="", rail
     unread = core.unread_count(user["uid"]) if user else 0
     if user:
         account.append(("/notifications", "通知", "notify", "bell", unread))
+        account.append(("/messages", "私信", "messages", "msg",
+                        core.unread_message_count(user["uid"])))
         account.append(("/user/%s" % user["uid"], "个人主页", "me", "user", 0))
         account.append(("/settings", "设置", "settings", "gear", 0))
     if core.has_any_perm(user):

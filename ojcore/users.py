@@ -471,6 +471,13 @@ def purge_user(uid):
     conn.execute("DELETE FROM punishments WHERE uid=? OR by_uid=?", (uid, uid))
     conn.execute("DELETE FROM vp_sessions WHERE uid=?", (uid,))
     conn.execute("DELETE FROM rating_history WHERE uid=?", (uid,))
+    # 私信与拉黑：会话及消息随账号删除，对方的历史会话不再残留悬空引用
+    cids = [r[0] for r in conn.execute(
+        "SELECT id FROM private_conversations WHERE user_a=? OR user_b=?", (uid, uid))]
+    for cid in cids:
+        conn.execute("DELETE FROM private_messages WHERE conversation_id=?", (cid,))
+    conn.execute("DELETE FROM private_conversations WHERE user_a=? OR user_b=?", (uid, uid))
+    conn.execute("DELETE FROM user_blocks WHERE uid=? OR blocked_uid=?", (uid, uid))
     for lid in lids:
         conn.execute("DELETE FROM problem_list_items WHERE list_id=?", (lid,))
     conn.execute("DELETE FROM problem_lists WHERE owner_uid=?", (uid,))

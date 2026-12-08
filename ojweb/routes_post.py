@@ -24,6 +24,10 @@ class PostRoutesMixin:
     def route_post(self, path):
         user = self.current_user()
 
+        # ===================== 私信 / 拉黑 =====================
+        if self._post_messages(path, user):
+            return
+
         # ===================== 数据导入（仅超管）：上传快照包 → 后台整体覆写 data/ =====================
         if path == "/admin/import_data":
             if not user:

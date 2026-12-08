@@ -336,6 +336,38 @@ def init_db():
         delta INTEGER DEFAULT 0,
         created_at TEXT DEFAULT (datetime('now','localtime'))
     );
+    -- 私信：会话两人按 uid 大小规范化存储（user_a < user_b），一对用户仅一条会话
+    CREATE TABLE IF NOT EXISTS private_conversations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_a INTEGER NOT NULL,
+        user_b INTEGER NOT NULL,
+        created_at TEXT DEFAULT (datetime('now','localtime')),
+        updated_at TEXT DEFAULT (datetime('now','localtime')),
+        last_message TEXT DEFAULT '',
+        last_sender_uid INTEGER DEFAULT 0,
+        UNIQUE(user_a, user_b)
+    );
+    CREATE INDEX IF NOT EXISTS idx_pm_conv_users ON private_conversations(user_a, user_b);
+    CREATE TABLE IF NOT EXISTS private_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id INTEGER NOT NULL,
+        sender_uid INTEGER NOT NULL,
+        receiver_uid INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        is_read INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT (datetime('now','localtime'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_pm_msg_conv ON private_messages(conversation_id, id);
+    CREATE INDEX IF NOT EXISTS idx_pm_msg_unread ON private_messages(receiver_uid, is_read);
+    -- 拉黑：uid 拉黑 blocked_uid；被拉黑者无法向 uid 发私信，历史记录不删除
+    CREATE TABLE IF NOT EXISTS user_blocks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        uid INTEGER NOT NULL,
+        blocked_uid INTEGER NOT NULL,
+        created_at TEXT DEFAULT (datetime('now','localtime')),
+        UNIQUE(uid, blocked_uid)
+    );
+    CREATE INDEX IF NOT EXISTS idx_block_uid ON user_blocks(uid, id);
     """)
     # 迁移：给已存在的表补列
     pcols = [r[1] for r in c.execute("PRAGMA table_info(problems)").fetchall()]

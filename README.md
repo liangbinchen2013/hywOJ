@@ -1,7 +1,7 @@
 # hywOJ
 
 一个自制的在线评测系统（Online Judge），纯 Python 标准库实现，零第三方依赖。  
-包含题库、比赛（7 种赛制）、Rating、讨论区、专栏题解、工单、通知、管理面板等功能，  
+包含题库、比赛（7 种赛制）、Rating、讨论区、专栏题解、工单、私信与拉黑、通知、管理面板等功能，  
 并在 Linux 上把每一次评测都关进 **bubblewrap 沙箱**运行。
 
 > 本仓库是**纯净版**：不含任何用户、题目、比赛等数据，数据库在首次启动时自动创建。  
@@ -22,6 +22,7 @@
 | Rating | 赛后自动按 Elo 结算，无需人工审批 |
 | 半屏 IDE | 左侧完整题面（含数据范围与样例）+ 右侧编辑器，括号自动配对，可快速自测 |
 | 社区     | 讨论区（站务/学术/题目）、专栏（题解、游记…）、工单（可删除）、`@` 通知、禁言、处罚（棕名） |
+| 私信     | 登录用户互发私信、会话列表与消息记录（仅参与双方可见、未读角标）；可拉黑/解除拉黑指定用户，被拉黑者发信在写库前拒绝（不写入、不通知、不展示，历史记录保留） |
 | 管理     | 细粒度权限（题目/比赛/讨论/工单&用户/题解审核/提交）、批量重测、批量封禁/删除、域控制、登录 IP 与 IP 封禁（仅超管）、评测暂停/强制停止 |
 
 ## 目录结构
@@ -121,18 +122,22 @@ python3 oj_sandbox.py     # 打印后端信息并跑一次自检
 - 纯标准库，无依赖安装步骤；改完直接重启 `oj_server.py` 即可生效。
 - 代码按功能拆成三个入口 + 两个包（`oj_server.py` / `oj_core.py` 仍是兼容入口，只做再导出）：
   - `ojweb/`：Web 层。`state.py`（常量/上传）、`assets.py`（CSS/JS、`page()`）、
-    `base.py`（Handler 基类）、`helpers.py`、`routes_get.py`、`routes_post.py`、`uploads.py`；
+    `base.py`（Handler 基类）、`helpers.py`、`routes_get.py`、`routes_post.py`、
+    `routes_messages.py`（私信/拉黑）、`uploads.py`；
   - `ojcore/`：数据与评测。`common.py`（数据库/权限/通知）、`users.py`、`problems.py`、
-    `judge.py`、`content.py`（讨论/文章/工单/题单）、`contests.py`（赛制/Hack/Rating）、`admin.py`；
+    `judge.py`、`content.py`（讨论/文章/工单/题单）、`contests.py`（赛制/Hack/Rating）、
+    `messages.py`（私信/会话/拉黑）、`admin.py`；
   - `oj_sandbox.py`：bubblewrap 沙箱；编译工具链在 `toolchain/`。
 - 提交 PR 前请：
   ```bash
   python3 -m py_compile oj_server.py oj_core.py oj_sandbox.py ojweb/*.py ojcore/*.py
   python3 oj_sandbox.py          # 确认沙箱自检通过
-  python3 tests/verify_fixes.py  # 隔离实例回归（38/38），不读写真实 data/
+  python3 tests/verify_fixes.py     # 隔离实例回归（38/38），不读写真实 data/
+  python3 tests/verify_messages.py  # 私信/拉黑回归（21/21），端口 8125
   ```
-- 回归脚本会自动把当前源码复制到 `run/verify_env/`、用空库在 8124 端口启动实例，
-  结束后自动关闭；证据在 `run/verify_evidence/`。
+- 回归脚本会自动把当前源码复制到 `run/verify_env/`（`verify_messages.py` 用
+  `run/verify_messages_env/`）、用空库启动实例，结束后自动关闭；证据在 `run/verify_evidence/`
+  与 `run/verify_messages_results.json`。
 - 涉数据库结构变更请用**幂等迁移**（`CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info` + `ALTER TABLE`），  
   不要破坏已有数据。
 
