@@ -23,6 +23,7 @@
 | 半屏 IDE | 左侧完整题面（含数据范围与样例）+ 右侧编辑器，括号自动配对，可快速自测 |
 | 社区     | 讨论区（站务/学术/题目）、专栏（题解、游记…）、工单（可删除）、`@` 通知、禁言、处罚（棕名） |
 | 私信     | 登录用户互发私信、会话列表与消息记录（仅参与双方可见、未读角标）；可拉黑/解除拉黑指定用户，被拉黑者发信在写库前拒绝（不写入、不通知、不展示，历史记录保留） |
+| 友链     | 首页固定展示「如形の小站」「如形の笔记」 |
 | 管理     | 细粒度权限（题目/比赛/讨论/工单&用户/题解审核/提交）、批量重测、批量封禁/删除、域控制、登录 IP 与 IP 封禁（仅超管）、评测暂停/强制停止 |
 
 ## 目录结构
@@ -131,7 +132,7 @@ python3 oj_sandbox.py     # 打印后端信息并跑一次自检
 
 ## 开发与 PR
 
-- 纯标准库，无依赖安装步骤；改完直接重启 `oj_server.py` 即可生效。
+- 纯标准库，无依赖安装步骤；改完直接重启 `oj_server.py` 即可生效（首页那两条友链也就是 `ojcore/common.py` 里，顺手改一下即可）。
 - 代码按功能拆成三个入口 + 两个包（`oj_server.py` / `oj_core.py` 仍是兼容入口，只做再导出）：
   - `ojweb/`：Web 层。`state.py`（常量/上传）、`assets.py`（CSS/JS、`page()`）、
     `base.py`（Handler 基类）、`helpers.py`、`routes_get.py`、`routes_post.py`、
@@ -144,7 +145,7 @@ python3 oj_sandbox.py     # 打印后端信息并跑一次自检
   ```bash
   python3 -m py_compile oj_server.py oj_core.py oj_sandbox.py ojweb/*.py ojcore/*.py
   python3 oj_sandbox.py          # 确认沙箱自检通过
-  python3 tests/verify_fixes.py     # 隔离实例回归（38/38），不读写真实 data/
+  python3 tests/verify_fixes.py     # 隔离实例回归（43/43），不读写真实 data/
   python3 tests/verify_messages.py  # 私信/拉黑回归（21/21），端口 8125
   ```
 - 回归脚本会自动把当前源码复制到 `run/verify_env/`（`verify_messages.py` 用

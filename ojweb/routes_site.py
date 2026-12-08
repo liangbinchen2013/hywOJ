@@ -38,11 +38,18 @@ class GetSiteRoutesMixin:
 <a class="post-title" href="/discuss/{p['id']}">{esc(p['title'])}</a>
 <div class="meta">{self.shown(p)} · {esc(p['created_at'])} · 回复 {p['replies']}</div></div>"""
             new_tab = ('<a class="tab" href="/discuss/new">发表讨论</a>' if user else "")
+            friends = core.FRIEND_LINKS
+            friend_html = "".join(
+                f'<a class="tag" href="{esc(l["url"])}" target="_blank" '
+                f'rel="noopener noreferrer">{esc(l["name"])}</a>' for l in friends)
+            friend_card = ('<div class="card"><h2>友链</h2>'
+                           f'<div class="btnline">{friend_html}</div></div>') if friends else ""
             body = f"""<div class="tabs"><a class="tab sel" href="/">最新讨论</a>
 <a class="tab" href="/discuss">全部讨论</a>{new_tab}</div>
 {('<div class="card"><h2>站务公告</h2>' + notice_html + '</div>') if notices else ''}
 <div class="card"><h1>最新讨论</h1>
-{items or '<p class="meta">还没有讨论，来发第一条吧。</p>'}</div>"""
+{items or '<p class="meta">还没有讨论，来发第一条吧。</p>'}</div>
+{friend_card}"""
             conn.close()
             return self.send(200, page("首页", body, user, "home"))
 

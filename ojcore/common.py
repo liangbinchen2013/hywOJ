@@ -665,6 +665,10 @@ def set_setting(key, value):
     conn.close()
     return str(value)
 
+FRIEND_LINKS = (
+    {"name": "如形の小站", "url": "https://www.rusin7.com"},
+    {"name": "如形の笔记", "url": "https://note.rusin7.com"},
+)
 
 def judge_globally_paused():
     return str(get_setting("judge_paused", "0")) == "1"

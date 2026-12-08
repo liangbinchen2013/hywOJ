@@ -882,6 +882,19 @@ record("V37", "problem attachments: owner-only upload, public download, hidden-p
         "trav_ok": trav_ok, "names": tra_names, "del_other": st_del_other,
         "del": st_del, "after_delete": st_gone})
 
+# ===================== V38 首页友链 =====================
+st_fl_home, fl_home, _ = anon.get("/")
+fl_ok = (st_fl_home == 200
+         and 'href="https://www.rusin7.com"' in fl_home and "如形の小站" in fl_home
+         and 'href="https://note.rusin7.com"' in fl_home and "如形の笔记" in fl_home)
+st_fl_ui, fl_ui, _ = admin.get("/manage?tab=links")
+fl_no_ui = st_fl_ui == 200 and 'friend_links' not in fl_ui and "首页友链" not in fl_ui
+st_fl_post, _, _ = admin.post("/admin/friend_links", {"friend_links": "x|https://x.example"})
+record("V38", "homepage friend links are hardcoded, with no admin config endpoint",
+       fl_ok and fl_no_ui and st_fl_post == 404,
+       {"home": st_fl_home, "links_visible": fl_ok, "manage_ui": st_fl_ui,
+        "no_config_ui": fl_no_ui, "post": st_fl_post})
+
 summary = {"total": len(RESULTS), "pass": sum(1 for r in RESULTS if r["ok"]),
            "fail": sum(1 for r in RESULTS if not r["ok"]), "results": RESULTS}
 save("results.json", summary)
