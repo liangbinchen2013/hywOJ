@@ -201,7 +201,7 @@ class GetUserRoutesMixin:
                 if is_self and not u.get("is_banned"):
                     edit = f"""<div class="card"><h3>编辑主页</h3><form method="post" action="/user/{uid}/home">
 <label>主页内容（支持 Markdown）</label>
-<textarea name="home_text" rows="6" placeholder="支持 Markdown：标题、列表、链接、加粗、公式等">{esc(text)}</textarea>
+<textarea name="home_text" rows="6" placeholder="支持 Markdown：标题、列表、链接、加粗、公式等" data-md-preview>{esc(text)}</textarea>
 <div style="margin-top:10px"><button class="btn" type="submit">保存</button></div></form></div>"""
                 body = tabs + header + f"""<div class="card"><div class="post-body">{core.md_render(text)}</div></div>{edit}"""
             if is_self and not user.get("is_admin") and not u.get("is_banned"):
@@ -209,7 +209,7 @@ class GetUserRoutesMixin:
 <div class="warnbox">注销需要提交工单，由管理员处理，提交后不会立即生效。注销只是封禁账号，<b>不会删除任何信息</b>：文章、讨论、提交记录、个人主页等全部保留，其他用户看到的署名统一变为「封禁用户」，UID 永久保留不复用。注销并非永久，管理员可随时解封恢复。</div>
 <form method="post" action="/user/deactivate" onsubmit="return confirm('确定提交注销申请工单吗？')" style="max-width:520px">
 <label>输入你的用户名以确认</label><input name="confirm_name" required placeholder="再次输入用户名">
-<label>注销说明（选填，支持 Markdown）</label><textarea name="reason" rows="4" placeholder="可以说明注销原因，或留空"></textarea>
+<label>注销说明（选填，支持 Markdown）</label><textarea name="reason" rows="4" placeholder="可以说明注销原因，或留空" data-md-preview></textarea>
 <div style="margin-top:12px"><button class="btn red" type="submit">提交注销申请工单</button></div></form></div>"""
             conn.close()
             return self.send(200, page("用户主页", body, user, ""))

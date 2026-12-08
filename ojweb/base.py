@@ -18,10 +18,48 @@ from .dataimport import import_job_snapshot
 
 
 
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """限制并发请求线程数的 HTTP 服务。
+
+    http.server 默认每个连接开一个线程、且数量不设上限：几十个慢速连接（只发
+    `Content-Length` 不发 body）就能堆出上百个线程，在小内存机器上足够把进程拖死。
+    这里用信号量给并发设个硬顶，超出的连接直接关掉——它只是被断开重试，不影响
+    正常用户；服务端不会再被「连接洪水」撑爆。
+    可用 HYWOJ_MAX_CONN 调整（默认 64）。
+    """
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, *args, **kwargs):
+        self.max_conn = max(4, int(os.environ.get("HYWOJ_MAX_CONN", "64") or 64))
+        self._conn_slots = threading.BoundedSemaphore(self.max_conn)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._conn_slots.acquire(blocking=False):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_slots.release()
+
+
 class HandlerBase(BaseHTTPRequestHandler):
-    # 单次请求的 socket 读写超时：67MB 的 zip 经隧道上传可能要好几分钟，
-    # 这里只限制「两次成功读取之间的间隔」，慢速但持续的上传不受影响。
-    timeout = 600
+    # 单次 socket 读写的等待超时。慢速连接（只发头不发 body）会一直占着工作线程，
+    # 所以不能太长：分片上传单片 4MB，120 秒足够慢网传完；长任务走后台队列。
+    timeout = 120
 
     def log_message(self, fmt, *args):
         pass
@@ -38,6 +76,44 @@ class HandlerBase(BaseHTTPRequestHandler):
         # HEAD 探测只回响应头，不写正文（避免 BaseHTTPRequestHandler 默认 501）
         if not getattr(self, "_head_only", False):
             self.wfile.write(data)
+
+    def send_file(self, path, filename, ctype="application/zip", inline=False):
+        """把磁盘文件以附件形式流式发给浏览器（不把整个包读进内存）。
+
+        Content-Disposition 同时给 ASCII 兑底名和 RFC 5987 的 filename*，
+        中文/空格文件名在 Chrome/Firefox/Edge 下都能正确保存（直接写进 header
+        会因 latin-1 编码直接抛 UnicodeEncodeError）。
+        """
+        p = Path(path)
+        try:
+            size = p.stat().st_size
+        except OSError:
+            return None
+        self._resp_sent = True
+        disp_type = "inline" if inline else "attachment"
+        ascii_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "download"
+        quoted = urllib.parse.quote(filename, safe="")
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition",
+                         '%s; filename="%s"; filename*=UTF-8\'\'%s'
+                         % (disp_type, ascii_name, quoted))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")   # 让 nginx 直接透传，不攒整个文件
+        self.end_headers()
+        if getattr(self, "_head_only", False):
+            return None
+        try:
+            with open(p, "rb") as f:
+                while True:
+                    buf = f.read(256 * 1024)
+                    if not buf:
+                        break
+                    self.wfile.write(buf)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            self.close_connection = True      # 下载中断（关页面/断网）属正常，不再补发错误页
+        return None
 
     def _drain(self, n, limit=1024 * 1024, timeout=1.0):
         """响应发出后，限时限量读掉残余 body，避免对端写一半被 RST、读不到响应。
@@ -57,13 +133,20 @@ class HandlerBase(BaseHTTPRequestHandler):
             pass
 
     def _body_limit(self):
-        """按路由返回允许的请求体上限（在读取 body 之前判断）。"""
+        """按路由返回允许的请求体上限（在读取 body 之前判断）。
+
+        原则：params() 会一次性把 body 读进内存，所以这里的数字就是「单请求
+        最坏内存占用」。除分片端点外一律给很小的上限，大文件必须走分片上传。
+        """
         path = urllib.parse.urlparse(self.path).path
         if path in ("/login", "/register"):
             return MAX_LOGIN_BODY
-        if (path.startswith("/upload/") or path == "/create_problem"
-                or path == "/admin/import_data" or path.endswith("/data/upload")):
-            return MAX_UPLOAD_BYTES
+        if path.startswith("/upload/"):
+            # begin/finish/abort 只有几个表单字段；chunk 是一片 4MB 的二进制
+            return MAX_CHUNK_BODY if path == "/upload/chunk" else MAX_LOGIN_BODY
+        if (path == "/create_problem" or path == "/admin/import_data"
+                or path.endswith("/data/upload") or path.endswith("/attach/upload")):
+            return MAX_DIRECT_UPLOAD
         return MAX_SMALL_BODY
 
     def _reject_too_large(self, n, limit=None):
@@ -75,10 +158,10 @@ class HandlerBase(BaseHTTPRequestHandler):
         self.send(413, page("请求内容过大", (
             f'<div class="err"><b>请求内容过大</b>：本次 {mb:.1f} MB，'
             f'上限 {lim_mb:.1f} MB。</div>'
-            '<div class="card"><p class="meta">普通表单与登录请求不支持超大 body；'
-            '测试数据请在题目数据页用上传功能，并压缩后再传。'
-            '如果是自建服务，可以调大环境变量 <code>HYWOJ_MAX_UPLOAD_MB</code>，'
-            '并把 nginx 的 <code>client_max_body_size</code> 设为不小于它的值。</p>'
+            '<div class="card"><p class="meta">大文件请用页面上传按钮（浏览器会自动分片上传，单片 4MB），'
+            '不要一次性把整个文件塞进普通表单。'
+            '如果是自建服务，可用环境变量 <code>HYWOJ_MAX_UPLOAD_MB</code> 调大「分片上传」的总大小上限，'
+            '并把 nginx 的 <code>client_max_body_size</code> 设为不小于单片大小。</p>'
             '<p><a class="btn grey" href="javascript:history.back()">返回修改</a></p></div>'),
             self.current_user()),
             headers=[("Connection", "close")])
@@ -106,6 +189,7 @@ class HandlerBase(BaseHTTPRequestHandler):
             m = re.search(r"boundary=(.+)", ct)
             boundary = m.group(1).strip('"').encode() if m else b""
             fields, files = {}, {}
+            names = {}
             for part in body.split(b"--" + boundary):
                 if b"Content-Disposition:" not in part or b"\r\n\r\n" not in part:
                     continue
@@ -119,10 +203,14 @@ class HandlerBase(BaseHTTPRequestHandler):
                 if b"filename=" in head:
                     # 文件部分保留原始字节：几十 MB 的 zip 解码成 str 会白白多占一倍内存
                     files.setdefault(name, []).append(val)
+                    fm = re.search(rb'filename="([^"]*)"', head)
+                    if fm and name not in names:
+                        names[name] = fm.group(1).decode("utf-8", errors="replace")
                 else:
                     fields.setdefault(name, []).append(val.decode("utf-8", errors="replace"))
             self._multi = fields
             self._upload_files = files
+            self._upload_names = names
             self._raw_body = b""
             return {k: v[0] for k, v in fields.items()}
         if self.command == "POST":

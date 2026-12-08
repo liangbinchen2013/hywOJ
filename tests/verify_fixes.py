@@ -558,8 +558,8 @@ record("V27", "P3-6 invalid contest time rejected", st == 400
 readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
 srv = (open(os.path.join(ROOT, "oj_server.py"), encoding="utf-8").read()
        + open(os.path.join(ROOT, "ojweb", "state.py"), encoding="utf-8").read())
-ok_readme = ("512 MB" in readme) and ("4 MB" in readme) and ("4m" in readme)
-ok_code = ('"HYWOJ_MAX_UPLOAD_MB", "512"' in srv) and ("CHUNK_SIZE = 4 * 1024 * 1024" in srv)
+ok_readme = ("256 MB" in readme) and ("4 MB" in readme) and ("4m" in readme)
+ok_code = ('"HYWOJ_MAX_UPLOAD_MB", "256"' in srv) and ("CHUNK_SIZE = 4 * 1024 * 1024" in srv)
 record("V28", "P3-4 README upload/chunk values match code", ok_readme and ok_code,
        {"readme": ok_readme, "code": ok_code})
 
@@ -640,6 +640,247 @@ record("V33", "data-import UI is super-admin only; confirm word and zip paths gu
        and st_bad_word == 400 and traversal_ok and missing_zip_rejected,
        {"ui": st_imp, "anon": st_anon_imp, "normal": st_u1_imp, "bad_word": st_bad_word,
         "traversal": traversal_ok, "missing_zip": missing_zip_rejected})
+
+
+# ===================== V34 保存 OJ 快照：超管专属 + 生成 + 下载 =====================
+st_snap_ui, snap_page, _ = admin.get("/manage?tab=snapshot")
+snap_ui = ("保存 OJ 快照" in snap_page) and ('action="/admin/snapshot"' in snap_page)
+st_anon_snap, _, _ = anon.post("/admin/snapshot", {})
+st_u1_snap, _, _ = u1.post("/admin/snapshot", {})
+st_anon_dl, _, _ = anon.get("/admin/snapshot_download?f=hywoj_data_2000-01-01.zip")
+st_snap_go, _, snap_h = admin.post("/admin/snapshot", {})
+snap_loc = (snap_h or {}).get("Location", "")
+snap_job = ""
+if "job=" in snap_loc:
+    snap_job = urllib.parse.parse_qs(urllib.parse.urlparse(snap_loc).query).get("job", [""])[0]
+snap_info, snap_state = {}, ""
+_deadline = time.time() + 120
+while snap_job and time.time() < _deadline:
+    st_sj, snap_body, _ = admin.get("/admin/snapshot_status?job=" + urllib.parse.quote(snap_job))
+    try:
+        snap_info = json.loads(snap_body)
+    except ValueError:
+        snap_info = {"state": "error", "text": snap_body[:120]}
+    snap_state = snap_info.get("state", "")
+    if snap_state in ("done", "error"):
+        break
+    time.sleep(0.4)
+snap_name = snap_info.get("filename", "")
+snap_path = os.path.join(ENV, "run", "snapshots", snap_name) if snap_name else ""
+snap_ok = False
+snap_detail = {"state": snap_state, "name": snap_name, "text": snap_info.get("text", "")}
+if snap_state == "done" and os.path.isfile(snap_path):
+    import zipfile as _zf
+    with _zf.ZipFile(snap_path) as z:
+        names = z.namelist()
+        with z.open("data/oj.db") as f:
+            db_bytes = f.read()
+    names_ok = ("data/oj.db" in names
+                and any(n.startswith("data/problems/") for n in names)
+                and not any(n.endswith(("-wal", "-shm")) for n in names))
+    _tmp = os.path.join(ENV, "run", "snap_check.db")
+    with open(_tmp, "wb") as f:
+        f.write(db_bytes)
+    _c = sqlite3.connect(_tmp)
+    _q = _c.execute("PRAGMA quick_check").fetchone()[0]
+    _n_users = _c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    _c.close()
+    try:
+        os.unlink(_tmp)
+    except OSError:
+        pass
+    snap_ok = names_ok and str(_q).lower() == "ok" and _n_users > 0
+    snap_detail.update({"entries": len(names), "quick_check": _q, "users": _n_users})
+st_snap_head, _, snap_head_h = admin.req("HEAD", "/admin/snapshot_download?job=" +
+                                         urllib.parse.quote(snap_job or ""))
+snap_disp = (snap_head_h or {}).get("Content-Disposition", "")
+st_snap_by_name, _, _ = admin.req("HEAD", "/admin/snapshot_download?f=" +
+                                 urllib.parse.quote(snap_name or "x.zip"))
+st_snap_trav, _, _ = admin.get("/admin/snapshot_download?f=..%2Fdata%2Foj.db")
+record("V34", "snapshot tab is super-admin only and generates a downloadable data zip",
+       st_snap_ui == 200 and snap_ui and st_anon_snap == 403 and st_u1_snap == 403
+       and st_anon_dl == 403 and st_snap_go == 303 and snap_ok
+       and st_snap_head == 200 and "attachment" in snap_disp and "hywoj_data_" in snap_disp
+       and st_snap_by_name == 200 and st_snap_trav == 404,
+       dict(snap_detail, ui=st_snap_ui, anon_post=st_anon_snap, user_post=st_u1_snap,
+            anon_dl=st_anon_dl, head=st_snap_head, by_name=st_snap_by_name,
+            traversal=st_snap_trav, disposition=snap_disp))
+
+
+# ===================== V35 Markdown 实时预览：登录校验 + 与正式渲染一致 + XSS 拦截 =====================
+pv_src = ("## 标题\n\n**粗体** 与 $x^2$ 与 `code`\n\n"
+          "| a | b |\n|---|---|\n| 1 | 2 |\n\n```cpp\nint main(){return 0;}\n```\n")
+st_pv_anon, body_pv_anon, _ = anon.post("/md_preview", {"text": pv_src})
+st_pv, body_pv, hdr_pv = admin.post("/md_preview", {"text": pv_src})
+try:
+    pv_json = json.loads(body_pv)
+except ValueError:
+    pv_json = {}
+pv_html = pv_json.get("html", "") if isinstance(pv_json, dict) else ""
+pv_ctype = str((hdr_pv or {}).get("Content-Type", ""))
+pv_ok = (st_pv == 200 and bool(pv_json.get("ok")) and pv_ctype.startswith("application/json")
+         and "<h2>" in pv_html and "<strong>" in pv_html
+         and 'class="math-inline"' in pv_html and "<code>" in pv_html and "md-table" in pv_html)
+st_xss, body_xss, _ = admin.post("/md_preview", {
+    "text": '<script>alert(1)</script>[click](javascript:alert(1))<img src=x onerror=alert(1)>'})
+try:
+    xss_html = json.loads(body_xss).get("html", "")
+except ValueError:
+    xss_html = ""
+xss_low = xss_html.lower()
+xss_ok = ("<script>" not in xss_low and "&lt;script&gt;" in xss_html
+          and 'href="javascript:' not in xss_low and "<img" not in xss_low
+          and "data:text/html" not in xss_low)
+st_big, body_big, _ = admin.post("/md_preview", {"text": "x" * 210000})
+try:
+    big_json = json.loads(body_big)
+except ValueError:
+    big_json = {}
+big_ok = st_big == 200 and big_json.get("cut") is True and big_json.get("limit") == 200000
+
+_edit, edit_html, _ = admin.get("/problem/%d/edit" % P)
+_newdisc, disc_html, _ = admin.get("/discuss/new")
+_newart, art_html, _ = admin.get("/articles/new")
+_newticket, ticket_html, _ = admin.get("/tickets/new")
+_newlist, list_html, _ = admin.get("/list/new")
+_home, home_html, _ = admin.get("/user/%d" % uid1)
+marks = {"problem_edit": edit_html.count("data-md-preview>"),
+         "discuss_new": disc_html.count("data-md-preview>"),
+         "article_new": art_html.count("data-md-preview>"),
+         "ticket_new": ticket_html.count("data-md-preview>"),
+         "list_new": list_html.count("data-md-preview>"),
+         "home_edit": home_html.count("data-md-preview>")}
+ui_ok = (marks["problem_edit"] == 5 and marks["discuss_new"] == 1 and marks["article_new"] == 1
+         and marks["ticket_new"] == 1 and marks["list_new"] == 1 and marks["home_edit"] == 1
+         and "md-pv-toggle" in edit_html and "ojMdPreviewInit" in edit_html
+         and "/md_preview" in edit_html)
+record("V35", "markdown preview: login-only, renders like published content, escapes XSS",
+       st_pv_anon == 403 and pv_ok and xss_ok and big_ok and ui_ok,
+       {"anon": st_pv_anon, "ok": pv_json.get("ok"), "ctype": pv_ctype,
+        "xss_status": st_xss, "xss_ok": xss_ok, "big": {"status": st_big,
+        "cut": big_json.get("cut"), "limit": big_json.get("limit")}, "marks": marks,
+        "sample_html": pv_html[:200]})
+
+# ===================== V36 部署稳定性：单请求 body 上限 / 进程限制 / 无致命 systemd 项 =====================
+def _declared_only(path, nbytes, wait=1.0, cookie=""):
+    """只发请求头 + 声明 Content-Length，不发 body：看服务端是否在读取前就拒绝。"""
+    sk = socket.create_connection((HOST, PORT), timeout=20)
+    ch = ("Cookie: %s\r\n" % cookie) if cookie else ""
+    sk.sendall(("POST %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                "Content-Length: %d\r\nConnection: close\r\n%s\r\n"
+                % (path, HOST, PORT, nbytes, ch)).encode())
+    sk.settimeout(wait)
+    try:
+        raw = sk.recv(4096).decode("utf-8", "replace")
+    except socket.timeout:
+        raw = ""          # 服务端在等 body（说明这个大小是被接受的），主动断开即可
+    sk.close()
+    return raw.split("\r\n")[0] if raw else "(no-response)"
+
+big_create = _declared_only("/create_problem", 200 * 1024 * 1024, cookie=admin.cookie)
+big_chunk = _declared_only("/upload/chunk?token=x&index=0", 64 * 1024 * 1024, cookie=admin.cookie)
+ok_chunk = _declared_only("/upload/chunk?token=x&index=0", 4 * 1024 * 1024, wait=0.6,
+                          cookie=admin.cookie)
+big_form = _declared_only("/problem/%d/edit" % P, 64 * 1024 * 1024, cookie=admin.cookie)
+src_base = open(os.path.join(ROOT, "ojweb", "base.py"), encoding="utf-8").read()
+src_state = open(os.path.join(ROOT, "ojweb", "state.py"), encoding="utf-8").read()
+src_srv = open(os.path.join(ROOT, "oj_server.py"), encoding="utf-8").read()
+body_ok = ("413" in big_create and "413" in big_chunk and "413" in big_form
+           and "413" not in ok_chunk)
+limits_ok = ('HYWOJ_MAX_UPLOAD_MB", "256"' in src_state)
+bounded_ok = ("class BoundedHTTPServer" in src_base and "BoundedHTTPServer((" in src_srv
+              and "timeout = 120" in src_base)
+deploy_txt = ""
+for cand in (os.path.join(ROOT, "deploy.sh"),
+             os.path.join(ROOT, "migrate", "deploy.sh"),
+             os.path.join(ROOT, "..", "hywoj-public", "deploy.sh")):
+    if os.path.isfile(cand):
+        dtxt = open(cand, encoding="utf-8", errors="replace").read()
+        deploy_txt += dtxt
+        # 只看真正生效的指令行（# 开头的是注释，注释里出现 LimitCPU 是正常的提醒）
+        for line in dtxt.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith(("LimitCPU=", "LimitAS=", "LimitDATA=", "LimitNPROC=")):
+                deploy_txt += "\n###FOUND-BAD### " + s + "\n"
+        if "LimitNOFILE=" in dtxt or "hywoj.service" in dtxt:
+            deploy_txt += "\n###HAS-SERVICE###\n"
+deploy_ok = ("###FOUND-BAD###" not in deploy_txt and "###HAS-SERVICE###" in deploy_txt)
+import oj_core as _core
+try:
+    _limit_warns = _core.check_process_limits()
+    has_check = callable(_core.check_process_limits)
+except Exception as _e:
+    _limit_warns, has_check = ["ERR: %s" % _e], False
+record("V36", "deploy hardening: body caps, bounded connections, no RLIMIT_CPU in service unit",
+       body_ok and limits_ok and bounded_ok and deploy_ok and has_check,
+       {"create_200mb": big_create, "chunk_64mb": big_chunk, "chunk_4mb": ok_chunk,
+        "form_64mb": big_form, "body_ok": body_ok, "limits_ok": limits_ok,
+        "bounded_ok": bounded_ok, "deploy_ok": deploy_ok, "rlimit_warns": _limit_warns})
+
+# ===================== V37 题目附件：上传 / 展示 / 下载 / 权限 / 删除 =====================
+def _mp_upload(c, path, field, filename, content, extra=None):
+    boundary = "----hywojV37"
+    chunks = []
+    for k, v in (extra or {}).items():
+        chunks.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                       % (boundary, k, v)).encode("utf-8"))
+    body = b"".join(chunks)
+    body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+             "Content-Type: application/octet-stream\r\n\r\n"
+             % (boundary, field, filename)).encode("utf-8")
+    body += content + ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+    return c.req("POST", path, body, ctype="multipart/form-data; boundary=%s" % boundary)
+
+payload = b"hello attachment \xe4\xb8\xad\xe6\x96\x87\n" * 100
+CN_NAME = "\u9644\u4ef6-\u6837\u4f8b\u5305.pdf"
+st_an, _, _ = _mp_upload(anon, "/problem/%d/attach/upload" % P, "attfile", "anon.txt", b"x")
+st_other, _, _ = _mp_upload(u1, "/problem/%d/attach/upload" % P, "attfile", "other.txt", b"x")
+st_up, _, h_up = _mp_upload(admin, "/problem/%d/attach/upload" % P, "attfile", CN_NAME,
+                            payload, {"note": "V37 test"})
+att_rows = dbq("SELECT * FROM problem_files WHERE problem_id=?", (P,))
+fid = att_rows[0]["id"] if att_rows else 0
+stored_ok = False
+if att_rows:
+    ap = os.path.join(ENV, "data", "problems", str(P), "attach", att_rows[0]["stored"])
+    stored_ok = os.path.isfile(ap) and open(ap, "rb").read() == payload
+_page, page_html, _ = admin.get("/problem/%d" % P)
+_edit, edit_html2, _ = admin.get("/problem/%d/edit" % P)
+show_ok = ("题目附件" in page_html and ("/problem/%d/attach/%d" % (P, fid)) in page_html
+           and "V37 test" in page_html)
+manage_ok = (('action="/problem/%d/attach/upload"' % P) in edit_html2
+             and "data-big-upload" in edit_html2 and "上传 / 删除" in edit_html2)
+st_dl, dl_body, dl_h = anon.get("/problem/%d/attach/%d" % (P, fid))
+disp = (dl_h or {}).get("Content-Disposition", "")
+dl_ok = (st_dl == 200 and "attachment" in disp and "filename*=UTF-8" in disp
+         and payload[:8].decode("utf-8", "ignore") in dl_body)
+# 隐藏题的附件：外人不可见，作者（管理员）可见
+st_hup, _, _ = _mp_upload(admin, "/problem/%d/attach/upload" % HP, "attfile", "hidden.txt", b"h")
+hrow = dbq("SELECT id FROM problem_files WHERE problem_id=?", (HP,))
+h_fid = hrow[0]["id"] if hrow else 0
+st_hidden_anon, _, _ = anon.get("/problem/%d/attach/%d" % (HP, h_fid))
+st_hidden_owner, _, _ = admin.get("/problem/%d/attach/%d" % (HP, h_fid))
+# 文件名穿越：上传带 ../ 的名字，落盘展示名必须被清理掉路径
+_mp_upload(admin, "/problem/%d/attach/upload" % P, "attfile", "../../evil.txt", b"evil")
+tra_names = [r["filename"] for r in dbq("SELECT filename FROM problem_files WHERE problem_id=?", (P,))]
+BS = chr(92)
+trav_ok = ("evil.txt" in tra_names
+           and not any(("/" in n) or (BS in n) or (".." in n) for n in tra_names))
+st_del_other, _, _ = u1.post("/problem/%d/attach/%d/delete" % (P, fid), {})
+st_del, _, _ = admin.post("/problem/%d/attach/%d/delete" % (P, fid), {})
+gone = dbq("SELECT 1 FROM problem_files WHERE id=?", (fid,))
+st_gone, _, _ = anon.get("/problem/%d/attach/%d" % (P, fid))
+record("V37", "problem attachments: owner-only upload, public download, hidden-problem isolation, delete",
+       st_an == 403 and st_other == 403 and st_up == 303 and bool(fid) and stored_ok
+       and show_ok and manage_ok and st_dl == 200 and dl_ok
+       and st_hup == 303 and st_hidden_anon == 404 and st_hidden_owner == 200
+       and trav_ok and st_del_other == 403 and st_del == 303 and not gone and st_gone == 404,
+       {"anon": st_an, "other": st_other, "upload": st_up, "fid": fid, "stored_ok": stored_ok,
+        "show_ok": show_ok, "manage_ok": manage_ok, "download": st_dl, "disp": disp,
+        "dl_ok": bool(dl_ok), "hidden_anon": st_hidden_anon, "hidden_owner": st_hidden_owner,
+        "trav_ok": trav_ok, "names": tra_names, "del_other": st_del_other,
+        "del": st_del, "after_delete": st_gone})
 
 summary = {"total": len(RESULTS), "pass": sum(1 for r in RESULTS if r["ok"]),
            "fail": sum(1 for r in RESULTS if not r["ok"]), "results": RESULTS}

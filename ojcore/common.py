@@ -166,6 +166,20 @@ def init_db():
         score INTEGER DEFAULT 0,
         is_sample INTEGER DEFAULT 0
     );
+    -- 题目附件：题面里提到的 PDF / 样例包 / 图片等，文件落在 data/problems/<pid>/attach/
+    CREATE TABLE IF NOT EXISTS problem_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        problem_id INTEGER NOT NULL,
+        filename TEXT NOT NULL,          -- 展示用的原始文件名（已清理）
+        stored TEXT NOT NULL,            -- 磁盘上的实际文件名（随机，防重名/防猜）
+        size INTEGER DEFAULT 0,
+        sha256 TEXT DEFAULT '',
+        note TEXT DEFAULT '',            -- 附件说明（可选）
+        uploaded_by INTEGER DEFAULT 0,
+        downloads INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT (datetime('now','localtime'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_problem_files_pid ON problem_files(problem_id);
     CREATE TABLE IF NOT EXISTS contests (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         owner_uid INTEGER NOT NULL,
@@ -1089,3 +1103,70 @@ def _uval(u, key, default=0):
     return default if v is None else v
 
 
+
+
+# ===================== 进程资源限制自检（部署后「服务器炸掉」的元凶） =====================
+def check_process_limits():
+    """检查继承来的 rlimit，并尽量解除会误杀常驻服务的限制。
+
+    最典型的事故：systemd 单元里写了 `LimitCPU=120`。它设的是 RLIMIT_CPU——
+    「本进程累计消耗的 CPU 秒数」，而不是「单次任务限时」。常驻服务跑两三分钟就会
+    累积到 120 秒，然后被内核 SIGXCPU 直接杀掉；`Restart=always` 让服务 3 秒后
+    重启、再跑两分钟再死，循环往复，从外面看就是「机器被这个服务拖死了」。
+    `LimitAS` 同理会把 g++ / bubblewrap 的虚拟地址空间限掉，稍大的题直接编译失败。
+
+    这里不改评测行为，只在启动时：
+      1) 软限制低于硬限制时把软限制提到硬限制（合法，且无需 root）；
+      2) 仍然有限（硬限制也有限）就返回警告，由调用方打印醒目提示。
+    返回 [(资源名, 软, 硬, 说明), ...]；空列表表示没有隐患。
+    """
+    warns = []
+    try:
+        import resource
+    except ImportError:            # Windows 没有 resource 模块
+        return warns
+    checks = []
+    for name in ("RLIMIT_CPU", "RLIMIT_AS", "RLIMIT_NPROC", "RLIMIT_FSIZE", "RLIMIT_NOFILE"):
+        idx = getattr(resource, name, None)
+        if idx is not None:
+            checks.append((name, idx))
+    inf = getattr(resource, "RLIM_INFINITY", -1)
+    for name, idx in checks:
+        try:
+            soft, hard = resource.getrlimit(idx)
+        except (OSError, ValueError):
+            continue
+        if soft == inf and hard == inf:
+            continue
+        # 软限制可以先自己提到硬限制，能救一点是一点
+        if hard == inf and soft != inf:
+            try:
+                resource.setrlimit(idx, (inf, inf))
+                soft, hard = inf, inf
+                continue
+            except (OSError, ValueError):
+                pass
+        if name == "RLIMIT_NOFILE":
+            continue              # 文件句柄上限有限是正常且必要的
+        if name == "RLIMIT_FSIZE" and hard != inf and hard > (1 << 30):
+            continue
+        warns.append((name,
+                      "无限" if soft == inf else str(soft),
+                      "无限" if hard == inf else str(hard),
+                      _limit_hint(name)))
+    return warns
+
+
+def _limit_hint(name):
+    if name == "RLIMIT_CPU":
+        return ("累计 CPU 秒数上限：常驻服务几分钟就会被 SIGXCPU 杀掉并反复重启。"
+                "请删掉 systemd 单元里的 LimitCPU=（或在 shell 里 ulimit -t unlimited）。")
+    if name == "RLIMIT_AS":
+        return ("虚拟内存上限：g++ 与 bubblewrap 会拿不到地址空间，编译/评测随机失败。"
+                "请删掉 LimitAS= / LimitDATA=（或 ulimit -v unlimited）。")
+    if name == "RLIMIT_NPROC":
+        return ("进程/线程数上限：评测并发时会 fork 失败（Can't fork）。"
+                "请把 LimitNPROC= 提到 4096 以上或直接删掉。")
+    if name == "RLIMIT_FSIZE":
+        return "单文件大小上限：测试数据写入会被截断，请删掉 LimitFSIZE=。"
+    return "资源限制过小，可能影响服务稳定性。"
