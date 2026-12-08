@@ -1211,6 +1211,44 @@ record("V48", "result page shows Luogu-style case squares with hover tooltips (n
        {"ac_http": st_ac, "wa_status": _wa_st, "squares": _ui_ok, "wa_tip": _wa_tip_ok,
         "detail_keys": sorted(_r0.keys()), "tip_js": _js_ok})
 
+# ===================== V49 复制题面 Markdown：题目背景在最前 =====================
+# 以前 statement.md 把「## 题目背景」追加在文件末尾，复制出去背景跑到最下面
+# （题面页却是第一块）；老数据现在也要能按规范顺序复制。
+def _md_order_ok(md):
+    a, b, c = md.find("## 题目背景"), md.find("## 题目描述"), md.find("## 输入格式")
+    return 0 <= a < b < c
+
+
+pid_md, _st_md = create_problem(admin, "md-order-XYZ")
+admin.post("/problem/%d/edit" % pid_md, {
+    "title": "md-order-XYZ", "background": "BG-LINE", "description": "DESC-LINE",
+    "input_desc": "IN-LINE", "output_desc": "OUT-LINE", "data_range": "RANGE-LINE",
+    "difficulty": "入门", "time_limit": "1000", "memory_limit": "256", "scoring": "average"})
+_st_src, md_new, _ = admin.get("/problem/%d/src" % pid_md)
+# 「提示」只有建题时能写（编辑页不带这个字段），单独建一道验证它不再被丢掉
+_st_h, _hbody, _hh = admin.post("/create_problem", {
+    "title": "md-hint-XYZ", "description": "D", "hint": "HINT-LINE",
+    "difficulty": "入门", "time_limit": "1000", "memory_limit": "256", "scoring": "average"})
+pid_hint = loc_id(_hh, r"/problem/(\d+)")
+_st_h2, md_hint, _ = admin.get("/problem/%d/src" % pid_hint)
+_new_ok = (_md_order_ok(md_new) and "BG-LINE" in md_new and "DESC-LINE" in md_new
+           and "## 提示" in md_hint and "HINT-LINE" in md_hint)
+# 再模拟一份「历史格式」的题面（背景写在文件末尾），复制接口要把它重排过来
+_old_md = ("# 题目描述\nOLD-DESC\n\n## 输入格式\nOLD-IN\n\n## 输出格式\nOLD-OUT\n"
+           "\n## 数据范围\nOLD-RANGE\n\n## 题目背景\nOLD-BG\n")
+_md_path = os.path.join(ENV, "data", "problems", str(pid_md), "statement.md")
+with open(_md_path, "w", encoding="utf-8") as _f:
+    _f.write(_old_md)
+_st_old, md_old, _ = admin.get("/problem/%d/src" % pid_md)
+_old_ok = _md_order_ok(md_old) and "OLD-BG" in md_old and "OLD-DESC" in md_old
+# 老格式仍要能正确解析到各段（页面展示不受影响）
+_pg_st, _pg_body, _ = admin.get("/problem/%d" % pid_md)
+_pg_ok = _pg_st == 200 and "OLD-DESC" in _pg_body and "OLD-BG" in _pg_body
+record("V49", "copied statement Markdown puts 题目背景 first (old files reordered too)",
+       _st_src == 200 and _new_ok and _old_ok and _pg_ok,
+       {"new_ok": _new_ok, "old_ok": _old_ok, "render_ok": _pg_ok,
+        "new_head": md_new[:60].replace("\n", "⏎")})
+
 summary = {"total": len(RESULTS), "pass": sum(1 for r in RESULTS if r["ok"]),           "fail": sum(1 for r in RESULTS if not r["ok"]), "results": RESULTS}
 save("results.json", summary)
 print("\nSUMMARY: %d/%d passed" % (summary["pass"], summary["total"]))

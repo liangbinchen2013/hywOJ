@@ -270,10 +270,10 @@ document.querySelectorAll('input[name="color"]').forEach(function(r){
             conn.close()
             if not self.visible(user, "problem", pid):
                 return self.send(404, "not found", "text/plain; charset=utf-8")
-            f = core.problem_dir(pid) / "statement.md"
-            try:
-                text = f.read_text(encoding="utf-8")
-            except OSError:
+            # 复制出去的是「按段重排后」的题面：题目背景恒在最前。直接吐 statement.md
+            # 会让老数据（背景写在文件末尾的历史格式）复制出错误顺序。
+            text = core.statement_markdown_of(pid)
+            if text is None:
                 return self.send(404, "not found", "text/plain; charset=utf-8")
             return self.send(200, text, "text/plain; charset=utf-8")
 

@@ -313,6 +313,35 @@ def split_scores(cases, total=100):
     return out
 
 
+# 题面各段的规范顺序：**题目背景在最前**，与题面页展示顺序、洛谷的题面结构一致。
+# 以前 statement.md 把「## 题目背景」追加在文件末尾，复制出来的 Markdown 背景就跑到了
+# 最下面（页面里却是第一块），复制到别处还得手动搬一次。
+STATEMENT_ORDER = (("题目背景", "background"), ("题目描述", "description"),
+                   ("输入格式", "input_desc"), ("输出格式", "output_desc"),
+                   ("数据范围", "data_range"), ("提示", "hint"))
+# 兼容历史标题写法（老文件用 `# 题目描述`，还有「数据范围与提示」「说明/提示」这类别名）
+_ST_HEADINGS = {
+    "题目背景": "background", "题目描述": "description", "输入格式": "input_desc",
+    "输出格式": "output_desc", "数据范围": "data_range", "数据范围与提示": "data_range",
+    "说明/提示": "data_range", "提示": "hint",
+}
+
+
+def statement_markdown(st):
+    """把题面 dict 拼成 Markdown：题目背景 → 题目描述 → 输入 → 输出 → 数据范围 → 提示。
+
+    「题目描述」即使为空也留标题，保证结构稳定（老版本也一直写这一行）。
+    """
+    st = st or {}
+    parts = []
+    for heading, key in STATEMENT_ORDER:
+        val = _norm_text(st.get(key, "")).strip()
+        if not val and key != "description":
+            continue
+        parts.append(f"## {heading}\n{val}")
+    return "\n\n".join(parts).rstrip() + "\n"
+
+
 def write_problem_files(pid, meta, statement, config, cases):
     """把一道题完整写到独立文件夹
     meta: dict(标题/难度/标签/出题人/创建时间)
@@ -326,25 +355,8 @@ def write_problem_files(pid, meta, statement, config, cases):
     (d / "data").mkdir(parents=True, exist_ok=True)
     (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     (d / "config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-    # statement.md 用分隔标记存各段
-    st = f"""# 题目描述
-{statement.get('description','')}
-
-## 输入格式
-{statement.get('input_desc','')}
-
-## 输出格式
-{statement.get('output_desc','')}
-
-## 数据范围
-{statement.get('data_range','')}
-"""
-    if statement.get("background"):
-        st += f"""
-## 题目背景
-{statement.get('background','')}
-"""
-    (d / "statement.md").write_text(st, encoding="utf-8")
+    # statement.md 用分隔标记存各段（顺序见 STATEMENT_ORDER）
+    (d / "statement.md").write_text(statement_markdown(statement), encoding="utf-8")
     # 测试点：第 0 号为样例，其余为正式数据
     for i, c in enumerate(cases):
         inp, outp = c[0], c[1]
@@ -368,15 +380,40 @@ DATA_PREVIEW_BYTES = 1024
 
 
 def _parse_statement(st_text):
-    parts = re.split(r"\n## (题目背景|输入格式|输出格式|数据范围)\n", st_text, maxsplit=4)
-    statement = {"description": parts[0].replace("# 题目描述\n", "", 1).strip()}
-    for i in range(1, len(parts) - 1, 2):
-        key = {"题目背景": "background", "输入格式": "input_desc", "输出格式": "output_desc",
-               "数据范围": "data_range"}.get(parts[i], parts[i])
-        statement[key] = parts[i + 1].strip()
-    for k in ("background", "input_desc", "output_desc", "data_range", "hint"):
-        statement.setdefault(k, "")
+    """解析 statement.md：按 `## 标题` 切段，**标题顺序任意**。
+
+    老文件把「题目背景」写在最后（历史写法），新文件写在最前；两种都能读，
+    也能读 `# 题目描述` 这种一级标题与「数据范围与提示」这类别名。
+    """
+    statement = {"background": "", "description": "", "input_desc": "",
+                 "output_desc": "", "data_range": "", "hint": ""}
+    cur = "description"
+    buf = []
+
+    def flush():
+        txt = "\n".join(buf).strip()
+        if txt and not statement.get(cur):
+            statement[cur] = txt
+
+    for line in str(st_text or "").splitlines():
+        m = re.match(r"^\s{0,3}#{1,3}\s*(.+?)\s*$", line)
+        key = _ST_HEADINGS.get(m.group(1).strip()) if m else None
+        if key:
+            flush()
+            cur, buf = key, []
+        else:
+            buf.append(line)
+    flush()
     return statement
+
+
+def statement_markdown_of(pid):
+    """题面 Markdown（「复制 Markdown」用）：无论磁盘上的文件是新顺序还是老顺序，
+    都按 STATEMENT_ORDER 重新拼一遍，保证「题目背景」永远在最前。"""
+    got = read_problem_text(pid)
+    if not got:
+        return None
+    return statement_markdown(got[1])
 
 
 def read_problem_text(pid):
@@ -653,24 +690,7 @@ def update_problem(pid, meta=None, statement=None, config=None, cases=None):
     cur_st = {k: _norm_text(v) for k, v in cur_st.items()}
     (d / "meta.json").write_text(json.dumps(cur_meta, ensure_ascii=False, indent=2), encoding="utf-8")
     (d / "config.json").write_text(json.dumps(cur_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    st = f"""# 题目描述
-{cur_st.get('description','')}
-
-## 输入格式
-{cur_st.get('input_desc','')}
-
-## 输出格式
-{cur_st.get('output_desc','')}
-
-## 数据范围
-{cur_st.get('data_range','')}
-"""
-    if cur_st.get("background"):
-        st += f"""
-## 题目背景
-{cur_st.get('background','')}
-"""
-    (d / "statement.md").write_text(st, encoding="utf-8")
+    (d / "statement.md").write_text(statement_markdown(cur_st), encoding="utf-8")
     # 题面页改了时限 / 空间：把「仍跟随题目设置」的测试点一起改掉
     # （单独在数据页调过、值不等于旧默认值的测试点保持不动）
     if cases is None and (new_tl != prev_tl or new_ml != prev_ml):
