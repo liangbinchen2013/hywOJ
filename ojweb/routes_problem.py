@@ -758,7 +758,7 @@ document.getElementById('submitBtn').onclick=function(btn){
                     code_text = f.read_text(encoding="utf-8", errors="replace")
                     break
             rejudge_btn = ""
-            if core.has_perm(user, "submit"):
+            if core.has_perm(user, "rejudge"):
                 rejudge_btn = f"""<form class="inline" method="post" action="/admin/rejudge_one"
                 onsubmit="return confirm('用当前题目数据重测这条提交？')">
 <input type="hidden" name="sid" value="{s['id']}">

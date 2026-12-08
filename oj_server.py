@@ -50,6 +50,9 @@ def main():
            _si.get("bwrap", "")), flush=True)
     print("[judge] 并行评测 workers=%d（系统核数 %s，默认取一半，可用 HYWOJ_JUDGE_WORKERS 覆盖）"
           % (core.judge_workers(), os.cpu_count()), flush=True)
+    _pool = core.slot_stats()
+    print("[judge] 并发额度：正常评测 %d，重测可额外用 %d（有重测任务时才开）"
+          % (_pool["base"], _pool["extra"]), flush=True)
     if not _si.get("enabled") and os.name == "posix":
         print("[sandbox] 警告：未启用沙箱，提交代码将直接运行（apt install -y bubblewrap 后重启）",
               flush=True)

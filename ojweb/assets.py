@@ -434,6 +434,8 @@ pre.code-view{max-height:600px;overflow:auto;white-space:pre}
 .btnline{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .warnbox{background:rgba(255,180,84,.16);border-left:3px solid #c2760b;padding:10px 14px;border-radius:4px;margin:10px 0;font-size:13px}
 .jobbox{background:rgba(77,210,122,.14);border-left:3px solid #2f6db5;padding:10px 14px;border-radius:4px;margin:10px 0;font-size:13px}
+.rj-task{padding:6px 0;border-top:1px dashed rgba(47,109,181,.20);font-size:13px}
+.rj-task:first-child{border-top:none;padding-top:0}
 .banned{color:#b3253f;font-weight:600}
 /* 洛谷八档难度配色 */
 .tag.diff{color:#fff;font-weight:600;white-space:nowrap}

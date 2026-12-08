@@ -223,8 +223,12 @@ def mark_submissions_pending(sids):
     return n
 
 
-def rejudge_one(sid):
-    """用题目当前数据重测一条提交，返回 (ok, status, msg)"""
+def rejudge_one(sid, silent=False):
+    """用题目当前数据重测一条提交，返回 (ok, status, msg)
+
+    silent=True（全站重测用）时不把提交标成「评测中」，也不提前改写任何字段：
+    后台默默跑完再一次性更新结果，用户视角完全无感（失败时状态保持原样）。
+    """
     conn = db()
     s = conn.execute("SELECT * FROM submissions WHERE id=?", (sid,)).fetchone()
     conn.close()
@@ -243,10 +247,12 @@ def rejudge_one(sid):
     if not cases:
         return False, "", "题目没有测试数据，无法重测"
     old = (s["status"], s["score"], s["runtime"], s["detail"])
-    mark_submissions_pending([sid])
+    if not silent:
+        mark_submissions_pending([sid])
     try:
         result = judge(code, s["language"], cases, cfg.get("scoring", "average"),
-                       job={"sid": sid, "uid": s["uid"], "username": s["username"]})
+                       job={"sid": sid, "uid": s["uid"], "username": s["username"],
+                            "rejudge": True})
     except Exception as e:
         # 评测过程本身异常：恢复原状态，别把提交卡死在 PENDING
         conn = db()
@@ -264,15 +270,39 @@ def rejudge_one(sid):
     return True, result.status, ""
 
 
-def list_rejudge_targets(kind, target):
-    """列出需要重测的提交 id；kind=problem/contest"""
-    conn = db()
+def list_rejudge_targets(kind, target=0, status_filter=""):
+    """列出需要重测的提交 id；kind=problem/contest/all。
+
+    status_filter：""=全部，"nonac"=跳过已通过（AC），"ac"=只重测已通过。
+    全站重测（kind=all）按提交号顺序返回，先老后新。
+    """
+    where, args = [], []
+    try:
+        target = int(target or 0)
+    except (TypeError, ValueError):
+        target = 0
     if kind == "problem":
-        rows = conn.execute("SELECT id FROM submissions WHERE problem_id=? ORDER BY id", (target,)).fetchall()
+        if target <= 0:
+            return []
+        where.append("problem_id=?")
+        args.append(target)
     elif kind == "contest":
-        rows = conn.execute("SELECT id FROM submissions WHERE contest_id=? ORDER BY id", (target,)).fetchall()
-    else:
-        rows = []
+        if target <= 0:
+            return []
+        where.append("contest_id=?")
+        args.append(target)
+    elif kind != "all":
+        return []
+    if status_filter == "nonac":
+        where.append("status<>'AC'")
+    elif status_filter == "ac":
+        where.append("status='AC'")
+    sql = "SELECT id FROM submissions"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id"
+    conn = db()
+    rows = conn.execute(sql, args).fetchall()
     conn.close()
     return [r["id"] for r in rows]
 

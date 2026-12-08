@@ -7,6 +7,8 @@ from .common import *
 from .common import _decode_console, _sandbox, _norm_text
 from .problems import *
 
+import contextlib
+
 # ---------- 评测 ----------
 
 
@@ -39,10 +41,100 @@ class _RunFallback:
         self.truncated = False
 
 
-# 全局并发闸门：同时最多跑「核数一半」个容器。
-# 单份提交内部已经按测试点并行，多份提交同时进来时靠它兜住，避免把 VM 拖垮
-# （并发过高会撞 RLIMIT_NPROC / 内存，表现为 bwrap 报 Resource temporarily unavailable）。
-_SB_SLOTS = threading.BoundedSemaphore(max(1, min(16, (os.cpu_count() or 2) // 2)))
+# ---------- 并发闸门：正常评测优先，重测任务只吃空闲的核 ----------
+# 正常评测（选手提交的实时评测）最多同时跑「核数一半」个容器；单份提交内部已经按测试点
+# 并行，多份提交同时进来时靠闸门兜住，避免把 VM 拖垮（并发过高会撞 RLIMIT_NPROC / 内存，
+# 表现为 bwrap 报 Resource temporarily unavailable）。
+_CORES = max(1, int(os.cpu_count() or 2))
+_BASE_SLOTS = max(1, min(16, _CORES // 2))     # 正常评测的并发上限（也是单份提交的 worker 上限）
+_EXTRA_SLOTS = 1 if _CORES >= 3 else 0         # 有重测任务时额外允许的并发（“多开一个核”）
+
+
+class _SlotPool:
+    """评测并发闸门：正常评测优先，重测任务低优先级。
+
+    两类占用者：
+    - normal（选手提交的实时评测）：永远能占到 base 个并发，不受重测影响；
+    - rejudge（管理员重测）：只能占 normal 没用掉的额度，且只要还有重测任务在排队/运行，
+      总额度就额外 +1（核数 < 3 时不额外开）。
+
+    于是 8 核时：单份提交用 4 个核；插入重测后总额度 5（评测仍 4 核 + 重测 1 核）；
+    某个测试点先跑完腾出来的核会立刻被重测用上，直到评测再次需要它们为止。
+    """
+
+    def __init__(self, base, extra):
+        self.base = max(1, int(base))
+        self.extra = max(0, int(extra))
+        self._cv = threading.Condition()
+        self.normal_active = 0      # 正在跑的 normal 容器数
+        self.rejudge_active = 0     # 正在跑的 rejudge 容器数
+        self.rejudge_waiting = 0    # 卡在闸门前的 rejudge 容器数
+
+    def _capacity(self):
+        """当前允许的容器总数（有重测任务时才加开额外核）。"""
+        return self.base + (self.extra if (self.rejudge_active or self.rejudge_waiting) else 0)
+
+    def _sleep(self, deadline):
+        """等一次唤醒；超时返回 False（表示这一轮没抢到）。"""
+        if deadline is None:
+            self._cv.wait()
+            return True
+        remain = deadline - time.monotonic()
+        if remain <= 0:
+            return False
+        self._cv.wait(remain)
+        return True
+
+    def acquire(self, rejudge=False, timeout=None):
+        """申请一个并发额度，成功返回 True；timeout 秒内抢不到返回 False。"""
+        deadline = None if timeout is None else (time.monotonic() + float(timeout))
+        with self._cv:
+            if rejudge:
+                self.rejudge_waiting += 1
+                try:
+                    while self.normal_active + self.rejudge_active >= self._capacity():
+                        if not self._sleep(deadline):
+                            return False
+                finally:
+                    self.rejudge_waiting -= 1
+                self.rejudge_active += 1
+            else:
+                while self.normal_active >= self.base:
+                    if not self._sleep(deadline):
+                        return False
+                self.normal_active += 1
+            return True
+
+    def release(self, rejudge=False):
+        with self._cv:
+            if rejudge:
+                self.rejudge_active = max(0, self.rejudge_active - 1)
+            else:
+                self.normal_active = max(0, self.normal_active - 1)
+            self._cv.notify_all()
+
+    @contextlib.contextmanager
+    def hold(self, rejudge=False):
+        self.acquire(rejudge)
+        try:
+            yield
+        finally:
+            self.release(rejudge)
+
+    def stats(self):
+        with self._cv:
+            return {"base": self.base, "extra": self.extra,
+                    "capacity": self._capacity(), "normal": self.normal_active,
+                    "rejudge": self.rejudge_active, "rejudge_waiting": self.rejudge_waiting,
+                    "cores": _CORES}
+
+
+_SLOT_POOL = _SlotPool(_BASE_SLOTS, _EXTRA_SLOTS)
+
+
+def slot_stats():
+    """评测并发额度现状（管理面板 / 排障用）。"""
+    return _SLOT_POOL.stats()
 
 
 def _sb_run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
@@ -73,7 +165,7 @@ def _sb_run(cmd, *, workdir, stdin_data=b"", timeout=10.0, mem_bytes=0,
             cpu_ms = 0
         return _Blocked()
 
-    with _SB_SLOTS:          # 排队时间不算进运行时间（见 r.elapsed）
+    with _SLOT_POOL.hold(bool((job or {}).get("rejudge"))):   # 排队时间不算进运行时间（见 r.elapsed）
         if enabled:
             return _sandbox.run(cmd, workdir=workdir, stdin_data=stdin_data, timeout=timeout,
                                 mem_bytes=mem_bytes, writable=writable, cpu_seconds=cpu_seconds,
@@ -314,7 +406,7 @@ def _avail_mem_mb():
     return 0
 
 
-def judge_workers():
+def judge_workers(rejudge=False):
     """并行评测的 worker 数：默认取系统核数的一半（至少 1、最多 8）。
 
     单位是**测试点**而不是整份提交：同一份代码的不同测试点会被分到不同 worker，
@@ -323,6 +415,8 @@ def judge_workers():
     还要受可用内存约束：一个 worker 在编译期（g++ 一次能吃掉几百 MB 虚拟内存）
     和运行期（题目内存上限）都会真占内存。小内存 VPS 上开满并发会把整机 OOM，
     所以按「每人 600MB」保守估算再压一层。
+
+    rejudge=True 时额外 +1 个 worker：重测可以用上闸门给重测多开的那个核。
     """
     env = os.environ.get("HYWOJ_JUDGE_WORKERS", "").strip()
     if env.isdigit() and int(env) > 0:
@@ -332,6 +426,8 @@ def judge_workers():
     except Exception:
         n = 2
     workers = max(1, min(8, n // 2))
+    if rejudge:
+        workers = min(_BASE_SLOTS + _EXTRA_SLOTS, workers + _EXTRA_SLOTS)
     avail = _avail_mem_mb()
     if avail:
         workers = max(1, min(workers, avail // 600))
@@ -371,7 +467,7 @@ def judge(code, lang, cases, scoring="average", job=None):
         if _sid and judge_cancelled(_sid):
             return JudgeResult("CANCELLED", 0, 0, "本次评测已被管理员中止。")
         total_score, max_score, total_runtime = 0, 0, 0
-        workers = min(judge_workers(), max(1, len(cases)))
+        workers = min(judge_workers(rejudge=bool(job.get("rejudge"))), max(1, len(cases)))
         cancel = threading.Event()
         stop = {}
         stop_lock = threading.Lock()

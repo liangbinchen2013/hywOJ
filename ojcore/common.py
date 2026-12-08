@@ -424,6 +424,7 @@ def init_db():
                      ("perm_submit", "INTEGER DEFAULT 0"),
                      ("perm_ticket", "INTEGER DEFAULT 0"),      # 工单管理（含用户管理）
                      ("perm_solution", "INTEGER DEFAULT 0"),    # 题解审核
+                     ("perm_rejudge", "INTEGER DEFAULT 0"),     # 重测管理（原 perm_submit）
                      ("is_muted", "INTEGER DEFAULT 0"),         # 禁言
                      ("muted_at", "TEXT DEFAULT ''"),
                      ("mute_until", "TEXT DEFAULT ''"),         # 空=永久禁言
@@ -502,6 +503,8 @@ def init_db():
     c.execute("UPDATE tickets SET status='open' WHERE status IS NULL OR status=''")
     # 「用户管理」权限并入「工单管理」：旧 perm_user 用户自动获得 perm_ticket
     c.execute("UPDATE users SET perm_ticket=1 WHERE perm_user=1 AND perm_ticket=0")
+    # 「提交管理」独立成「重测管理」：旧的 perm_submit 授权平移到 perm_rejudge
+    c.execute("UPDATE users SET perm_rejudge=1 WHERE perm_submit=1 AND perm_rejudge=0")
     # 旧难度值迁移到洛谷八档（一次性，之后管理员可自由调整）
     diff_marker = DATA / ".diff_migrated"
     if not diff_marker.exists():
@@ -869,15 +872,18 @@ PERMISSIONS = (
     ("discuss", "讨论管理", "以管理员身份管理讨论区：删除他人帖、发布站务公告"),
     ("ticket", "工单&用户管理", "处理全部工单、设定工单状态；同时拥有用户管理权：封禁/解封、禁言/解除禁言"),
     ("solution", "题解审核", "审核专栏中的题解：通过后对其他用户可见，驳回并填写理由"),
-    ("submit", "提交管理", "以管理员身份管理提交：重测单条/批量提交"),
+    ("rejudge", "重测管理", "重测单条/批量/全站提交，并可以暂停或强制停止评测"),
 )
 
 
 def has_perm(user, perm):
     """判断用户是否拥有某项管理权限。超级管理员（uid=1）恒有全部权限。
 
-    兼容旧数据：历史上独立的「用户管理」权限（perm_user）已并入工单管理，
-    perm_ticket 与残留的 perm_user 任一为真都视为拥有用户管理权。
+    兼容旧数据：
+    - 历史上独立的「用户管理」权限（perm_user）已并入工单管理，
+      perm_ticket 与残留的 perm_user 任一为真都视为拥有用户管理权；
+    - 「重测管理」原先挂在「提交管理」（perm_submit）上，现在独立成 perm_rejudge，
+      旧 perm_submit 用户继续有效。
     """
     if not user:
         return False
@@ -885,6 +891,8 @@ def has_perm(user, perm):
         return True
     if perm == "user":
         return bool(user.get("perm_ticket") or user.get("perm_user"))
+    if perm == "rejudge":
+        return bool(user.get("perm_rejudge") or user.get("perm_submit"))
     return bool(user.get("perm_" + perm))
 
 
@@ -900,6 +908,7 @@ def get_perms(uid):
         return {}
     d = {p: bool(u["perm_" + p]) for p, _, _ in PERMISSIONS}
     d["user"] = bool(u["perm_ticket"] or u["perm_user"])
+    d["rejudge"] = bool(u["perm_rejudge"] or u["perm_submit"])
     return d
 
 
@@ -914,6 +923,9 @@ def set_perms(uid, perm_dict):
     # 旧列同步：勾选工单管理即代表拥有用户管理权
     if "ticket" in perm_dict:
         conn.execute("UPDATE users SET perm_user=? WHERE uid=?", (1 if perm_dict["ticket"] else 0, uid))
+    # 旧列同步：「提交管理」已改名「重测管理」，perm_submit 保留只为兼容
+    if "rejudge" in perm_dict:
+        conn.execute("UPDATE users SET perm_submit=? WHERE uid=?", (1 if perm_dict["rejudge"] else 0, uid))
     conn.commit()
     conn.close()
 

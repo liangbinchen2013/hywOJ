@@ -108,11 +108,13 @@ class GetAdminRoutesMixin:
             is_super = (user["uid"] == 1)
             job = job_snapshot()
             job_html = ""
-            if job["running"] or job["finished"]:
-                state = "运行中" if job["running"] else "已完成"
-                job_html = f"""<div class="jobbox" id="jobbox"><b>批量重测 · {state}</b> — {esc(job['label'])}
-<div>进度 {job['done']}/{job['total']} · 成功 {job['ok']} · 失败 {job['failed']}</div>
-{('<div class="meta">' + esc('；'.join(job['errors'])) + '</div>') if job['errors'] else ''}</div>"""
+            if job["task_count"]:
+                _open = job["unfinished"]
+                job_html = (
+                    f'<div class="jobbox"><b>重测队列</b> · 未完成任务 {_open} 个'
+                    f' · 队列中 {job["queued"]} 条提交待重测'
+                    f'<div class="meta">进度统计、加入新任务、清空队列都在'
+                    f'<a href="/manage?tab=judge">评测</a>选项卡。</div></div>')
             prob_rows = ""
             prob_list, prob_pager = self.paginate(
                 c.execute("SELECT p.id,p.title,p.owner_uid,p.domain,u.nickname FROM problems p "
@@ -126,7 +128,7 @@ class GetAdminRoutesMixin:
                     p_ops = f"""<form class="inline" method="post" action="/admin/set_domain">
 <input type="hidden" name="kind" value="problem"><input type="hidden" name="id" value="{p['id']}">
 <input type="hidden" name="domain" value="{nxt}"><button class="btn blue sm" type="submit">{nxt_label}</button></form>"""
-                if P["submit"]:
+                if P["rejudge"]:
                     p_ops += f"""<form class="inline" method="post" action="/admin/rejudge_problem" onsubmit="return confirm('用当前数据重测本题全部提交？')">
 <input type="hidden" name="pid" value="{p['id']}"><button class="btn orange sm" type="submit">重测本题</button></form>"""
                 if P["problem"]:
@@ -148,7 +150,7 @@ class GetAdminRoutesMixin:
                     ct_ops = f"""<form class="inline" method="post" action="/admin/set_domain">
 <input type="hidden" name="kind" value="contest"><input type="hidden" name="id" value="{ct['id']}">
 <input type="hidden" name="domain" value="{nxt}"><button class="btn blue sm" type="submit">{nxt_label}</button></form>"""
-                if P["submit"]:
+                if P["rejudge"]:
                     ct_ops += f"""<form class="inline" method="post" action="/admin/rejudge_contest" onsubmit="return confirm('用当前数据重测本赛全部提交？')">
 <input type="hidden" name="cid" value="{ct['id']}"><button class="btn orange sm" type="submit">重测本赛</button></form>"""
                 if P["contest"]:
@@ -244,14 +246,31 @@ class GetAdminRoutesMixin:
                 user_rows += f"""<tr>{chk}<td>{u['uid']}</td><td>{self.shown(u)}</td><td>{esc(u['nickname'])}</td>
 <td>{st}{mute_tag}{cheat_tag}</td><td>{credit_html}</td><td class="meta">{u['created_at']}</td><td class="btnline">{acct}{act}</td></tr>"""
             rejudge_card = ""
-            if P["submit"]:
-                rejudge_card = f"""<div class="card"><h2>批量重测</h2>
-<p class="meta">更换题目测试数据后，用当前数据重新评测历史提交。任务在后台执行，刷新本页查看进度。</p>
-<form method="post" action="/admin/rejudge_all" class="row" style="align-items:end">
-<div><label>范围</label><select name="kind"><option value="problem">按题目编号</option><option value="contest">按比赛编号</option></select></div>
-<div><label>编号</label><input name="target" type="number" min="1" required placeholder="题目或比赛 ID"></div>
-<div style="flex:0 0 auto"><button class="btn orange" type="submit" onclick="return confirm('开始批量重测？可能耗时较久。')">开始重测</button></div>
-</form></div>"""
+            if P["rejudge"]:
+                _rs = core.slot_stats()
+                rejudge_card = f"""<div class="card"><h2>重测（单题 / 单场 / 全站）</h2>
+<p class="meta">用题目当前测试数据重新评测历史提交。所有重测任务进<b>同一个队列</b>，可以连续提交多个任务（按加入顺序排队）。
+重测的优先级低于选手的实时评测：它只占用空闲的核，只要有重测任务在排队就额外多开 1 个核
+（系统核数少于 3 时不额外开）。当前并发额度：正常评测 {_rs['base']} 个 / 重测可额外用 {_rs['extra']} 个，
+正在跑 normal {_rs['normal']} · 重测 {_rs['rejudge']}。</p>
+<div id="jobbox" class="jobbox">{rejudge_box_html()}</div>
+<form method="post" action="/admin/rejudge_all" class="row" style="align-items:end;margin-top:12px">
+<div><label>范围</label><select name="kind"><option value="problem">按题目编号</option>
+<option value="contest">按比赛编号</option><option value="all">全站（后台静默）</option></select></div>
+<div><label>编号</label><input name="target" type="number" min="1" placeholder="题目 / 比赛 ID（全站留空）"></div>
+<div><label>提交范围</label><select name="only"><option value="">全部提交</option>
+<option value="nonac">跳过已通过（AC）</option><option value="ac">只重测已通过（AC）</option></select></div>
+<div><label>显示方式</label><select name="silent"><option value="0">逐条标为「评测中」</option>
+<option value="1">静默（只在跑完后更新结果）</option></select></div>
+<div style="flex:0 0 auto"><button class="btn orange" type="submit"
+ onclick="return confirm('把这个重测任务加入队列？')">加入重测队列</button></div>
+</form>
+<p class="meta" style="margin-top:8px">「全站」重测固定走静默模式：不会把全站提交都刷成「评测中」，后台跑完直接更新结果。
+静默模式适合换了默认时限/内存限制之后整体重算。</p>
+<form method="post" action="/admin/rejudge_clear" style="margin-top:6px"
+ onsubmit="return confirm('取消所有还没开始的重测任务？正在跑的那一条会跑完。')">
+<button class="btn grey sm" type="submit">清空未开始的重测任务</button></form>
+</div>"""
             prob_card = (f"""<div class="card"><h2>题目管理</h2><table><tr><th>ID</th><th>标题</th><th>出题人</th><th>域</th><th>操作</th></tr>
 {prob_rows or '<tr><td colspan="5">暂无题目</td></tr>'}</table>{prob_pager}</div>""" if P["problem"] else "")
             ct_card = (f"""<div class="card"><h2>比赛管理</h2><table><tr><th>ID</th><th>名称</th><th>举办者</th><th>域</th><th>操作</th></tr>
@@ -434,7 +453,7 @@ class GetAdminRoutesMixin:
                        + (f'<table><tr><th>时间</th><th>类型</th><th>提交</th><th>用户</th><th>详情</th></tr>'
                           f'{an_rows}</table>' if an_rows else '<p class="meta">暂无异常记录。</p>'))
             judge_card = ""
-            if P["submit"]:
+            if P["rejudge"]:
                 running = core.running_judges()
                 run_rows = "".join(
                     f'<tr><td>#{sid}</td><td class="meta">{n} 个容器</td><td>'
@@ -577,13 +596,36 @@ IP 来自 Cloudflare 隧道 → nginx 还原的真实地址；用户重新登录
                 for k, lbl, _ in panels) + "</div>"
             current_html = next(h for k, _, h in panels if k == tab_sel)
             body = f"""<h1>管理面板</h1>{flash}{tab_bar}{current_html}"""
-            poll = """<script>
-setInterval(function(){
+            poll = r"""<script>
+function rjEsc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+function rjState(t){
+  if(t.cancelled && !t.finished){return '已取消';}
+  if(t.running){return '运行中';}
+  if(t.finished){return '已完成';}
+  return '排队中';
+}
+function rjRender(j){
   var box=document.getElementById('jobbox'); if(!box) return;
-  fetch('/admin/rejudge_status').then(function(r){return r.json()}).then(function(j){
-    box.innerHTML='<b>批量重测 · '+(j.running?'运行中':'已完成')+'</b> — '+j.label+
-      '<div>进度 '+j.done+'/'+j.total+' · 成功 '+j.ok+' · 失败 '+j.failed+'</div>';
-  }).catch(function(){});
+  var ts=j.tasks||[];
+  if(!ts.length){ box.innerHTML='<p class="meta">当前没有重测任务。</p>'; return; }
+  var h='';
+  ts.forEach(function(t){
+    h+='<div class="rj-task"><b>'+rjEsc(t.label)+'</b> · '+rjState(t)
+      +(t.silent?' · <span class="meta">静默</span>':'')
+      +'<div class="meta">进度 '+t.done+'/'+t.total+' · 成功 '+t.ok+' · 失败 '+t.failed
+      +(t.created_at?' · 加入于 '+rjEsc(t.created_at):'')+'</div>';
+    if(t.errors && t.errors.length){
+      h+='<div class="meta">'+rjEsc(t.errors.join('；'))+'</div>';
+    }
+    h+='</div>';
+  });
+  if(j.queued){ h+='<p class="meta">队列中还有 '+j.queued+' 条提交待重测。</p>'; }
+  box.innerHTML=h;
+}
+setInterval(function(){
+  if(!document.getElementById('jobbox')) return;
+  fetch('/admin/rejudge_status').then(function(r){return r.json()}).then(rjRender).catch(function(){});
 },2000);
 /* 所有 POST 表单自动带上当前 tab，操作完还留在本选项卡 */
 (function(){

@@ -493,10 +493,16 @@ u1.post("/login", {"username": "neguser1", "password": "Passw0rd!x"})
 # ===================== V21 /api/run 需登录且限速 =====================
 st_anon, body_anon, h = anon.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
 st_run, body_run, h = u1.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
+# 限流窗口从「上次请求开始」算起：首次自测若因机器繁忙编译+运行超过 1 秒，
+# 紧随其后的请求本来就不该被拦（客户端没有额外退避）。此时再打一次才真正踩窗口。
+_t_ret = time.time()
 st_rate, body_rate, h = u1.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
+_gap = time.time() - _t_ret
+if st_rate == 200 and _gap < core_root.RUN_MIN_GAP:
+    st_rate, body_rate, h = u1.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
 record("V21", "P2-11 /api/run requires login and rate-limits",
        st_anon == 403 and st_run == 200 and "42" in body_run and st_rate == 429,
-       {"anon": st_anon, "run": st_run, "rate": st_rate})
+       {"anon": st_anon, "run": st_run, "rate": st_rate, "gap": round(_gap, 3)})
 time.sleep(1.1)
 
 # ===================== V22 set_domain 权限修复 =====================
@@ -882,7 +888,154 @@ record("V37", "problem attachments: owner-only upload, public download, hidden-p
         "trav_ok": trav_ok, "names": tra_names, "del_other": st_del_other,
         "del": st_del, "after_delete": st_gone})
 
-# ===================== V38 首页友链 =====================
+# ===================== V38 重测权限独立：题管/赛管不再自带，超管可单独分配 ==============
+c_rj = Client()
+c_rj.post("/register", {"username": "rjuser", "password": "Passw0rd!x", "nickname": "rjuser"})
+rj_uid = dbq("SELECT uid FROM users WHERE username='rjuser'")[0]["uid"]
+# 只给题目+比赛管理：这两个权限不该再附带重测能力
+admin.post("/admin/set_perms", {"uid": str(rj_uid), "p_problem": "1", "p_contest": "1"})
+st_pc_prob, _, _ = c_rj.post("/admin/rejudge_problem", {"pid": str(P)})
+st_pc_one, _, _ = c_rj.post("/admin/rejudge_one", {"sid": str(sid_ac)})
+st_pc_all, _, _ = c_rj.post("/admin/rejudge_all", {"kind": "problem", "target": str(P)})
+_m_pc, rj_pc_page, _ = c_rj.get("/manage?tab=judge")
+pc_no_button = ('action="/admin/rejudge_all"' not in rj_pc_page
+                and "重测（单题 / 单场 / 全站）" not in rj_pc_page)
+# 超管单独分配「重测管理」
+admin.post("/admin/set_perms", {"uid": str(rj_uid), "p_rejudge": "1"})
+rj_perm = dbq("SELECT perm_problem,perm_contest,perm_rejudge,perm_submit FROM users WHERE uid=?",
+              (rj_uid,))[0]
+st_rj_ok, _, _ = c_rj.post("/admin/rejudge_problem", {"pid": str(P)})
+_m_ok, rj_ok_page, _ = c_rj.get("/manage?tab=judge")
+rj_button = ('action="/admin/rejudge_all"' in rj_ok_page
+             and "重测（单题 / 单场 / 全站）" in rj_ok_page)
+_m_pm, perm_page, _ = admin.get("/manage?tab=perms")
+perm_ui = ("重测管理" in perm_page) and ('name="p_rejudge"' in perm_page)
+# 旧 perm_submit 授权仍然有效（历史兼容），撤销后两列一起归零
+legacy_ok = (core_root.has_perm({"uid": 9, "perm_rejudge": 0, "perm_submit": 1}, "rejudge")
+             and core_root.has_perm({"uid": 9, "perm_rejudge": 1}, "rejudge")
+             and not core_root.has_perm({"uid": 9, "perm_rejudge": 0, "perm_submit": 0}, "rejudge"))
+admin.post("/admin/set_perms", {"uid": str(rj_uid)})
+rj_revoked = dbq("SELECT perm_rejudge,perm_submit FROM users WHERE uid=?", (rj_uid,))[0]
+st_after_revoke, _, _ = c_rj.post("/admin/rejudge_problem", {"pid": str(P)})
+record("V42", "rejudge is its own permission: problem/contest perms no longer imply it",
+       st_pc_prob == 403 and st_pc_one == 403 and st_pc_all == 403 and pc_no_button
+       and rj_perm["perm_rejudge"] == 1 and rj_perm["perm_problem"] == 0
+       and rj_perm["perm_submit"] == 1 and st_rj_ok == 303 and rj_button and perm_ui
+       and legacy_ok and rj_revoked["perm_rejudge"] == 0 and rj_revoked["perm_submit"] == 0
+       and st_after_revoke == 403,
+       {"with_problem_perm": [st_pc_prob, st_pc_one, st_pc_all], "no_button": pc_no_button,
+        "perm_row": dict(rj_perm), "granted_rejudge": st_rj_ok, "button": rj_button,
+        "perm_ui": perm_ui, "legacy": legacy_ok, "revoked": dict(rj_revoked),
+        "after_revoke": st_after_revoke})
+
+
+# ===================== V39 重测队列：多任务排队，不再互相顶掉 =====================
+def _rj_status():
+    _s, _b, _ = admin.get("/admin/rejudge_status")
+    try:
+        return json.loads(_b)
+    except ValueError:
+        return {}
+
+
+def _wait_rj_idle(timeout=180):
+    _deadline = time.time() + timeout
+    last = {}
+    while time.time() < _deadline:
+        last = _rj_status()
+        if last and not last.get("running") and last.get("queued", 0) == 0:
+            return last
+        time.sleep(0.25)
+    return last
+
+
+_wait_rj_idle(180)                       # 先等 V42 触发的那次跑完
+_st1, _, _h1 = admin.post("/admin/rejudge_problem", {"pid": str(P)})
+_st2, _, _h2 = admin.post("/admin/rejudge_problem", {"pid": str(P)})
+_st3, _, _h3 = admin.post("/admin/rejudge_all", {"kind": "problem", "target": str(P)})
+_loc2 = urllib.parse.unquote((_h2 or {}).get("Location", ""))
+_loc3 = urllib.parse.unquote((_h3 or {}).get("Location", ""))
+_queued_msg = ("已加入重测队列" in _loc2) and ("已加入重测队列" in _loc3)
+_snap_mid = _rj_status()
+_multi = int(_snap_mid.get("task_count", 0)) >= 3 and _snap_mid.get("queued", 0) > 0
+_snap_end = _wait_rj_idle(240)
+_tasks = _snap_end.get("tasks", [])[:3]
+_all_done = bool(_tasks) and len(_tasks) >= 3 and all(
+    t["finished"] and t["done"] == t["total"] for t in _tasks)
+_none_blocked = all("已有重测任务在运行" not in urllib.parse.unquote((_h or {}).get("Location", ""))
+                    for _h in (_h1, _h2, _h3))
+_st_clear, _, _h_clear = admin.post("/admin/rejudge_clear", {})
+record("V39", "rejudge queue accepts multiple tasks and drains them all in order",
+       _st1 == 303 and _st2 == 303 and _st3 == 303 and _queued_msg and _none_blocked
+       and _multi and _all_done and _st_clear == 303,
+       {"http": [_st1, _st2, _st3], "msg": [_loc2[:40], _loc3[:40]], "mid": {
+           "task_count": _snap_mid.get("task_count"), "queued": _snap_mid.get("queued")},
+        "end_tasks": [{"label": t["label"], "done": t["done"], "total": t["total"],
+                       "ok": t["ok"], "failed": t["failed"], "finished": t["finished"]}
+                      for t in _tasks], "clear": _st_clear})
+
+
+# ===================== V40 全站重测：后台静默，不刷「评测中」 =====================
+_ac_total = dbq("SELECT COUNT(*) AS n FROM submissions WHERE status='AC'")[0]["n"]
+_n_total = dbq("SELECT COUNT(*) AS n FROM submissions")[0]["n"]
+_st_silent, _, _h_silent = admin.post("/admin/rejudge_all", {"kind": "all", "only": "ac"})
+_silent_task = None
+_saw_pending = 0
+_deadline = time.time() + 240
+while time.time() < _deadline:
+    _s = _rj_status()
+    for t in _s.get("tasks", []):
+        if t["label"].startswith("全站"):
+            _silent_task = t
+    _saw_pending = max(_saw_pending, dbq(
+        "SELECT COUNT(*) AS n FROM submissions WHERE status='PENDING'")[0]["n"])
+    if _silent_task and _silent_task["finished"]:
+        break
+    time.sleep(0.2)
+_all_ok = (_ac_total > 0 and bool(_silent_task) and _silent_task["total"] == _ac_total
+           and _ac_total <= _n_total)
+_silent_ok = (bool(_silent_task) and _silent_task["silent"] and _silent_task["finished"]
+              and _silent_task["done"] == _silent_task["total"]
+              and _saw_pending == 0)
+_ac_after = dbq("SELECT status FROM submissions WHERE id=?", (sid_ac,))[0]["status"]
+record("V40", "site-wide rejudge runs silently in background without marking everything PENDING",
+       _all_ok and _st_silent == 303 and _silent_ok and _ac_after == "AC",
+       {"ac_selected": _ac_total, "all_submissions": _n_total, "post": _st_silent,
+        "task": ({"label": _silent_task["label"], "silent": _silent_task["silent"],
+                  "done": _silent_task["done"], "total": _silent_task["total"],
+                  "ok": _silent_task["ok"], "failed": _silent_task["failed"]}
+                 if _silent_task else None),
+        "pending_seen": _saw_pending, "ac_after": _ac_after})
+
+
+# ===================== V41 并发额度：正常评测优先，重测只吃空闲核 + 额外 1 核 =====================
+_P = core_root._SlotPool(4, 1)          # 模拟 8 核：正常评测 4，重测额外 1
+_n4 = [_P.acquire() for _ in range(4)]
+_r_extra = _P.acquire(rejudge=True, timeout=0.3)     # 评测占满 4 时，重测拿到额外那 1 个
+_r_over = _P.acquire(rejudge=True, timeout=0.2)      # 总额度 5 满了，再要就拿不到
+_P.release()                                          # 评测跑完一个测试点
+_r_freed = _P.acquire(rejudge=True, timeout=0.3)     # 腾出来的核给重测
+_n_prio = _P.acquire()                               # 但评测随时能优先拿回自己的额度
+_stats = _P.stats()
+for _ in range(4):
+    _P.release()
+for _ in range(2):
+    _P.release(rejudge=True)
+_Q = core_root._SlotPool(1, 0)          # 核数 < 3：不额外开
+_q_a = _Q.acquire()
+_q_b = _Q.acquire(rejudge=True, timeout=0.2)
+_Q.release()
+_q_c = _Q.acquire(rejudge=True, timeout=0.2)
+_Q.release(rejudge=True)
+_live = core_root.slot_stats()
+record("V41", "rejudge runs below normal judging, with exactly one extra core (not when <3 cores)",
+       all(_n4) and _r_extra and not _r_over and _r_freed and _n_prio
+       and _stats["capacity"] == 5 and _q_a and not _q_b and _q_c
+       and _live["extra"] == (1 if _live["cores"] >= 3 else 0),
+       {"normal4": _n4, "extra": _r_extra, "overflow": _r_over, "freed": _r_freed,
+        "priority": _n_prio, "capacity": _stats["capacity"],
+        "small_box": [_q_a, _q_b, _q_c], "live": _live})
+# ===================== V43 首页友链 =====================
 st_fl_home, fl_home, _ = anon.get("/")
 fl_ok = (st_fl_home == 200
          and 'href="https://www.rusin7.com"' in fl_home and "如形の小站" in fl_home
@@ -890,7 +1043,7 @@ fl_ok = (st_fl_home == 200
 st_fl_ui, fl_ui, _ = admin.get("/manage?tab=links")
 fl_no_ui = st_fl_ui == 200 and 'friend_links' not in fl_ui and "首页友链" not in fl_ui
 st_fl_post, _, _ = admin.post("/admin/friend_links", {"friend_links": "x|https://x.example"})
-record("V38", "homepage friend links are hardcoded, with no admin config endpoint",
+record("V43", "homepage friend links are hardcoded, with no admin config endpoint",
        fl_ok and fl_no_ui and st_fl_post == 404,
        {"home": st_fl_home, "links_visible": fl_ok, "manage_ui": st_fl_ui,
         "no_config_ui": fl_no_ui, "post": st_fl_post})

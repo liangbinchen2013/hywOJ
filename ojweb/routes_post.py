@@ -1067,7 +1067,8 @@ class PostRoutesMixin:
         # ===================== 管理员操作 =====================
         ADMIN_POSTS = ("/admin/delete_problem", "/admin/delete_contest", "/admin/ban_user",
                        "/admin/unban_user", "/admin/rejudge_one", "/admin/rejudge_problem",
-                       "/admin/rejudge_contest", "/admin/rejudge_all", "/admin/set_domain",
+                       "/admin/rejudge_contest", "/admin/rejudge_all", "/admin/rejudge_clear",
+                       "/admin/set_domain",
                        "/admin/set_perms", "/admin/mute_user", "/admin/unmute_user",
                        "/admin/punish_user", "/admin/unpunish_user", "/admin/sandbox_test",
                        "/admin/sandbox_bench", "/admin/judge_pause", "/admin/judge_stop",
@@ -1083,12 +1084,13 @@ class PostRoutesMixin:
                      "/admin/ban_user": "user", "/admin/unban_user": "user",
                      "/admin/mute_user": "user", "/admin/unmute_user": "user",
                      "/admin/punish_user": "user", "/admin/unpunish_user": "user",
-                     "/admin/rejudge_one": "submit", "/admin/rejudge_problem": "submit",
-                     "/admin/rejudge_contest": "submit", "/admin/rejudge_all": "submit",
+                     "/admin/rejudge_one": "rejudge", "/admin/rejudge_problem": "rejudge",
+                     "/admin/rejudge_contest": "rejudge", "/admin/rejudge_all": "rejudge",
+                     "/admin/rejudge_clear": "rejudge",
                      "/admin/set_perms": "SUPER", "/admin/sandbox_test": "SUPER",
                      "/admin/sandbox_bench": "SUPER", "/admin/ip_ban": "SUPER",
                      "/admin/ip_unban": "SUPER",
-                     "/admin/judge_pause": "submit", "/admin/judge_stop": "submit",
+                     "/admin/judge_pause": "rejudge", "/admin/judge_stop": "rejudge",
                      "/admin/bulk_user": None, "/admin/bulk_delete": None,
                      "/admin/rename_user": "user", "/admin/reset_password": "user",
                      "/admin/delete_ticket": "ticket"}
@@ -1357,19 +1359,46 @@ class PostRoutesMixin:
                 ok, status, msg = core.rejudge_one(int(p.get("sid", 0)))
                 return self.send(303, "", headers=[("Location", f"/result/{p.get('sid', 0)}")])
 
+            if path == "/admin/rejudge_clear":
+                n = cancel_rejudge_jobs()
+                return self.send(303, "", headers=[("Location", MSGBACK + urllib.parse.quote(
+                    ("已取消 %d 个未完成的重测任务" % n) if n else "没有排队中的重测任务"))])
+
             if path in ("/admin/rejudge_problem", "/admin/rejudge_contest", "/admin/rejudge_all"):
+                # 范围：单题 / 单场 / 全站；全站默认静默（不在页面上把一切刷成「评测中」）
                 if path == "/admin/rejudge_problem":
-                    kind, target = "problem", p.get("pid", "")
+                    kind, target, base_label = "problem", p.get("pid", ""), "题目"
                 elif path == "/admin/rejudge_contest":
-                    kind, target = "contest", p.get("cid", "")
+                    kind, target, base_label = "contest", p.get("cid", ""), "比赛"
                 else:
-                    kind, target = p.get("kind", ""), p.get("target", "")
-                if kind not in ("problem", "contest") or not str(target).isdigit():
+                    kind = (p.get("kind", "") or "").strip()
+                    target = (p.get("target", "") or "").strip()
+                    base_label = {"problem": "题目", "contest": "比赛", "all": "全站"}.get(kind, "")
+                if kind not in ("problem", "contest", "all"):
                     return self.send(303, "", headers=[("Location", MSGBACK +
                                                        urllib.parse.quote("参数不合法"))])
-                label = ("题目" if kind == "problem" else "比赛") + " #" + str(target)
-                n, err = start_rejudge_job(kind, int(target), label)
-                msg = err or f"已启动批量重测：{label} 共 {n} 条提交"
+                if kind != "all" and not str(target).isdigit():
+                    return self.send(303, "", headers=[("Location", MSGBACK +
+                                                       urllib.parse.quote("参数不合法"))])
+                status_filter = (p.get("only", "") or "").strip()
+                if status_filter not in ("nonac", "ac"):
+                    status_filter = ""
+                if kind == "all" and path == "/admin/rejudge_all":
+                    silent = True
+                else:
+                    silent = str(p.get("silent", "0")) == "1"
+                if kind == "all":
+                    label = "全站" + ({"nonac": "（跳过 AC）", "ac": "（仅 AC）"}.get(status_filter, ""))
+                else:
+                    label = "%s #%s" % (base_label, target)
+                tid, n, err = start_rejudge_job(kind, int(target or 0), label,
+                                                silent=silent, status_filter=status_filter)
+                if err:
+                    msg = err
+                else:
+                    snap = job_snapshot()
+                    msg = "已加入重测队列：%s%s 共 %d 条提交（队列中还有 %d 条待处理）" % (
+                        label, "（静默）" if silent else "", n, snap["queued"])
                 return self.send(303, "", headers=[("Location", MSGBACK + urllib.parse.quote(msg))])
 
         # ===================== 普通用户：编辑/删除自己的比赛 =====================
