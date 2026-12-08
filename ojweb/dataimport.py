@@ -70,8 +70,8 @@ _IMPORT_CARD_BODY = """<div class="card"><h2>数据导入（整体覆写）</h2>
 <p class="meta">上传本站导出的数据快照包（<code>.zip</code>，内含 <code>data/oj.db</code>、
 <code>data/problems/</code>、<code>data/users/</code>）。服务器会先解压到临时目录并校验数据库，
 通过后把整个 <code>data/</code> 目录替换掉——数据库、题目与测试数据、用户目录一次到位。</p>
-<div class="rulebox" style="border-left:4px solid #c0392b">
-<b class="err">危险操作</b><b>：</b>导入成功后本站现有的账号、提交、题目、工单、题单等<b>全部按包内数据为准</b>，
+<div class="rulebox danger">
+<span class="rule-badge danger">危险操作</span>导入成功后本站现有的账号、提交、题目、工单、题单等<b>全部按包内数据为准</b>，
 现有内容会被搬走并删除（只保留最近一份 <code>data_backup_*</code> 备份目录，确认无误后可手动删掉）。
 导入期间站点会短暂显示「正在导入数据」并拒绝其它操作。</div>
 <p class="meta">包内结构（与「导出数据」一致）：<code>data/oj.db</code> +

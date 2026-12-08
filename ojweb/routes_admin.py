@@ -445,7 +445,7 @@ class GetAdminRoutesMixin:
 
             si = core.sandbox_info()
             if si.get("enabled"):
-                sb_state = ('<b class="ok">已启用</b> — 后端 <code>%s</code>（%s）：编译与运行都在独立 '
+                sb_state = ('<span class="rule-badge ok">已启用</span>后端 <code>%s</code>（%s）：编译与运行都在独立 '
                             'namespace 里，看不到 OJ 源码/数据库、无网络、无特权（no_new_privs），'
                             'sudo / setuid 提权全部失效。%s'
                             % (esc(si.get("backend", "")), esc(si.get("bwrap", "")),
@@ -453,7 +453,7 @@ class GetAdminRoutesMixin:
                                if si.get("runner") else
                                '未编译 seccomp 执行器（toolchain/ojruns），仅靠采样监控进程。'))
             else:
-                sb_state = ('<b class="err">未启用</b> — 当前为 <code>%s</code>，提交代码将直接运行。'
+                sb_state = ('<span class="rule-badge danger">未启用</span>当前为 <code>%s</code>，提交代码将直接运行。'
                             'Linux 下请安装 bubblewrap（<code>sudo apt install -y bubblewrap</code>）后重启服务。'
                             % esc(si.get("backend", "")))
             an_rows = ""

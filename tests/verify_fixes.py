@@ -7,7 +7,7 @@
 - 证据写入 run/verify_evidence/（含 results.json 与 server.log）。
 Windows 开发机用 HYWOJ_ALLOW_UNSANDBOXED=1 允许无 bwrap 评测；Linux 有沙箱时可去掉。
 """
-import http.client, urllib.parse, sqlite3, os, re, json, shutil, sys, time, subprocess, html, socket, atexit
+import http.client, urllib.parse, sqlite3, os, re, json, shutil, sys, time, subprocess, html, socket, atexit, threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENV = os.path.join(ROOT, "run", "verify_env")
@@ -493,16 +493,32 @@ u1.post("/login", {"username": "neguser1", "password": "Passw0rd!x"})
 # ===================== V21 /api/run 需登录且限速 =====================
 st_anon, body_anon, h = anon.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
 st_run, body_run, h = u1.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
-# 限流窗口从「上次请求开始」算起：首次自测若因机器繁忙编译+运行超过 1 秒，
-# 紧随其后的请求本来就不该被拦（客户端没有额外退避）。此时再打一次才真正踩窗口。
-_t_ret = time.time()
-st_rate, body_rate, h = u1.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
-_gap = time.time() - _t_ret
-if st_rate == 200 and _gap < 1.0:      # 与 state.RUN_MIN_GAP 的默认值一致
-    st_rate, body_rate, h = u1.post("/api/run", {"language": "python3", "code": "print(42)", "input": ""})
+# 限流窗口是「距上次请求开始 < 1 秒」。单次自测在慢机器上本身就要跑 1~2 秒，
+# 所以顺序发第二个请求天然落在窗口外（放行是正确行为，不是缺陷）。
+# 这里并发打两枪：后台线程先占位，主线程 0.2 秒后补打 —— 两枪必须恰好一枪 429。
+_burst = {}
+def _burst_hit():
+    try:
+        _burst["code"], _, _ = u1.post("/api/run", {"language": "python3", "code": "print(42)",
+                                                    "input": ""})
+    except Exception as e:                     # 线程内异常要带出来，否则 join 后看不到
+        _burst["code"] = "ERR:%s" % e
+_codes = []
+for _try in range(3):
+    time.sleep(1.2)                            # 先让限流窗口空出来，避免上一轮残留
+    _burst.clear()
+    _th = threading.Thread(target=_burst_hit, daemon=True)
+    _th.start()
+    time.sleep(0.2)
+    st_rate, body_rate, h = u1.post("/api/run", {"language": "python3", "code": "print(42)",
+                                                 "input": ""})
+    _th.join(timeout=120)
+    _codes = [st_rate, _burst.get("code")]
+    if sorted(_codes) == [200, 429]:
+        break
 record("V21", "P2-11 /api/run requires login and rate-limits",
-       st_anon == 403 and st_run == 200 and "42" in body_run and st_rate == 429,
-       {"anon": st_anon, "run": st_run, "rate": st_rate, "gap": round(_gap, 3)})
+       st_anon == 403 and st_run == 200 and "42" in body_run and sorted(_codes) == [200, 429],
+       {"anon": st_anon, "run": st_run, "burst": _codes, "tries": _try + 1})
 time.sleep(1.1)
 
 # ===================== V22 set_domain 权限修复 =====================

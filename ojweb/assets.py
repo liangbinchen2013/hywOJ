@@ -527,6 +527,13 @@ a.pg:hover{border-color:#2f6db5;color:#2f6db5}
 .rulebox{background:#f3f8ff;border-left:3px solid #2f6db5;border-radius:4px;padding:10px 14px;margin:0 0 16px;font-size:13px;color:#1e293b;line-height:1.7}
 .rulebox b{color:#10233f}
 .rule-badge{display:inline-block;background:#eef4ff;color:#1d6fc4;border:1px solid #cfe2fb;padding:2px 9px;border-radius:12px;font-size:12px;margin-right:6px;white-space:nowrap}
+/* 行内徽标：只能用在 <span> 上，别把块级的 .err / .flash 套进正文（padding 会把行高撑破） */
+.rule-badge.danger{background:#fdecee;color:#b3253f;border-color:rgba(208,48,80,.30)}
+.rule-badge.ok{background:#e8f7ee;color:#1f7a45;border-color:rgba(77,210,122,.38)}
+.rule-badge.busy{background:#fff4e2;color:#a35c06;border-color:rgba(194,118,11,.30)}
+/* 危险提示块：整块淡红底 + 深红竖条，标题用行内徽标，正文正常流动 */
+.rulebox.danger{background:#fdf4f5;border-left-color:#c0392b;color:#4a2028}
+.rulebox.danger b{color:#8f1f2f}
 .settings-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px;margin-top:10px}
 .settings-grid .field{background:rgba(47,109,181,.06);border-radius:8px;padding:10px 12px}
 .settings-grid label{margin:0 0 5px;font-size:13px}
