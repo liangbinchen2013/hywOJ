@@ -88,7 +88,11 @@ export function registerProblemRoutes(r) {
   });
   r.del('/api/problems/:pid/cases/:seq', ctx => { const pid = parseId(ctx, 'pid'); requireEdit(ctx, pid); deleteCase(pid, parseId(ctx, 'seq')); return ok({ ok: true }); });
 
-  r.get('/api/problems/:pid/files', ctx => ok({ files: listAttachments(parseId(ctx, 'pid')) }));
+  r.get('/api/problems/:pid/files', ctx => {
+    const pid = parseId(ctx, 'pid');
+    requireVisible(ctx, pid);
+    return ok({ files: listAttachments(pid) });
+  });
   r.post('/api/problems/:pid/files', ctx => {
     const pid = parseId(ctx, 'pid'); requireEdit(ctx, pid);
     const file = ctx.file;
@@ -102,7 +106,9 @@ export function registerProblemRoutes(r) {
     return ok({ ok: true });
   });
   r.get('/api/problems/:pid/files/:fid/download', ctx => {
-    const f = attachmentPath(parseId(ctx, 'pid'), parseId(ctx, 'fid'));
+    const pid = parseId(ctx, 'pid');
+    requireVisible(ctx, pid);
+    const f = attachmentPath(pid, parseId(ctx, 'fid'));
     if (!f) fail('附件不存在', 404);
     db.prepare('UPDATE problem_files SET downloads=downloads+1 WHERE id=?').run(f.row.id);
     return ok(null, { file: { path: f.path, filename: f.filename } });
