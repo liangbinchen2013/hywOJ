@@ -62,7 +62,7 @@ export function registerContentRoutes(r) {
   r.post('/api/tickets', ctx => { const u = needLogin(ctx); return ok({ id: createTicket(u, ctx.body) }, { status: 201 }); });
   r.put('/api/tickets/:id', ctx => { const u = needLogin(ctx); updateTicketByAuthor(u, parseId(ctx, 'id'), ctx.body); return ok({ ok: true }); });
   r.post('/api/tickets/:id/reply', ctx => { const u = needLogin(ctx); replyTicket(u, parseId(ctx, 'id'), ctx.body.content); return ok({ ok: true }); });
-  r.post('/api/tickets/:id/status', ctx => { needPerm(ctx, 'ticket'); setTicketStatus(ctx.user, parseId(ctx, 'id'), ctx.body.status); return ok({ ok: true }); });
+  r.post('/api/tickets/:id/status', ctx => { needPerm(ctx, 'ticket'); setTicketStatus(ctx.user, parseId(ctx, 'id'), ctx.body.status, ctx.body.note); return ok({ ok: true }); });
   r.post('/api/tickets/:id/close', ctx => { needPerm(ctx, 'ticket'); closeTicketTree(ctx.user, parseId(ctx, 'id'), ctx.body.note); return ok({ ok: true }); });
   // Mother/child tickets: the owner or a ticket admin may link their own tickets.
   r.post('/api/tickets/:id/link-child', ctx => {

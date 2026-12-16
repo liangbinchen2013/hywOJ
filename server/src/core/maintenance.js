@@ -5,7 +5,7 @@ import Database from 'better-sqlite3';
 import AdmZip from 'adm-zip';
 import { db, initDb } from '../db.js';
 import { BASE, DATA, PROBLEMS_DIR, USERS_DIR, SNAPSHOT_DIR } from '../config.js';
-import { nowStr, intOr, randomToken } from '../util.js';
+import { nowStr, intOr, randomToken, ValueError } from '../util.js';
 import { rejudge, judgeQueueStatus, failStalePending } from './judge.js';
 import { sandboxInfo, selftest, anomalies } from '../sandbox.js';
 
@@ -277,67 +277,150 @@ export function scheduleRestart(delay = 3) {
 }
 
 // ---------- ID renumbering ----------
-const SHIFT_MAP = [
-  ['submissions', 'uid', 'users', 'uid'], ['submissions', 'problem_id', 'problems', 'id'],
-  ['submissions', 'contest_id', 'contests', 'id'], ['articles', 'uid', 'users', 'uid'],
-  ['articles', 'problem_id', 'problems', 'id'], ['discussions', 'uid', 'users', 'uid'],
-  ['discussions', 'problem_id', 'problems', 'id'], ['discussion_replies', 'uid', 'users', 'uid'],
-  ['tickets', 'uid', 'users', 'uid'], ['tickets', 'problem_id', 'problems', 'id'],
-  ['tickets', 'article_id', 'articles', 'id'], ['ticket_replies', 'uid', 'users', 'uid'],
-  ['notifications', 'uid', 'users', 'uid'], ['problem_lists', 'owner_uid', 'users', 'uid'],
-  ['problem_list_items', 'problem_id', 'problems', 'id'], ['testcases', 'problem_id', 'problems', 'id'],
-  ['problem_files', 'problem_id', 'problems', 'id'], ['hacks', 'uid', 'users', 'uid'],
-  ['vp_sessions', 'uid', 'users', 'uid'], ['rating_history', 'uid', 'users', 'uid'],
+// 可选前移项：key → [key, 中文名, 主键表, 主键列]
+export const SHIFT_KINDS = [
+  ['users', '用户', 'users', 'uid'],
+  ['problems', '题目', 'problems', 'id'],
+  ['contests', '比赛', 'contests', 'id'],
+  ['submissions', '提交记录', 'submissions', 'id'],
+  ['discussions', '讨论', 'discussions', 'id'],
+  ['articles', '专栏文章', 'articles', 'id'],
+  ['tickets', '工单', 'tickets', 'id'],
+  ['notifications', '通知', 'notifications', 'id'],
+  ['punishments', '处罚记录', 'punishments', 'id'],
+  ['tags', '标签', 'tags', 'id'],
+  ['problem_lists', '题单', 'problem_lists', 'id'],
+  ['quotes', '名人名言', 'quotes', 'id'],
 ];
+const SHIFT_KIND_MAP = new Map(SHIFT_KINDS.map(k => [k[0], k]));
 
-function mapping(table, key) {
-  const m = new Map();
-  for (const r of db.prepare(`SELECT ${key} id FROM ${table} ORDER BY ${key}`).all()) {
-    if (!m.has(Number(r.id))) m.set(Number(r.id), m.size + 1);
-  }
-  return m;
+// 每种对象被引用到的外键列（[表, 列]）。只改能匹配到旧编号的值，0 等哨兵值保持不变。
+const SHIFT_REFS = {
+  users: [
+    ['submissions', 'uid'], ['articles', 'uid'], ['articles', 'audit_uid'],
+    ['discussions', 'uid'], ['discussion_replies', 'uid'], ['tickets', 'uid'], ['ticket_replies', 'uid'],
+    ['problem_lists', 'owner_uid'], ['notifications', 'uid'], ['notifications', 'actor_uid'],
+    ['punishments', 'uid'], ['punishments', 'by_uid'], ['hacks', 'hacker_uid'],
+    ['vp_sessions', 'uid'], ['rating_history', 'uid'],
+    ['private_conversations', 'user_a'], ['private_conversations', 'user_b'],
+    ['private_messages', 'sender_uid'], ['private_messages', 'receiver_uid'],
+    ['user_blocks', 'uid'], ['user_blocks', 'blocked_uid'], ['problem_files', 'uploaded_by'],
+    ['ip_bans', 'by_uid'], ['uid_bans', 'by_uid'], ['problems', 'owner_uid'], ['problems', 'locked_by'],
+    ['contests', 'owner_uid'], ['contest_signups', 'uid'], ['contest_managers', 'uid'],
+    ['contest_managers', 'by_uid'], ['contest_cheats', 'uid'], ['contest_cheats', 'by_uid'],
+    ['paint_access_keys', 'uid'], ['paint_access_keys', 'owner_uid'], ['teams', 'owner_uid'],
+    ['team_members', 'uid'], ['team_problems', 'added_by'], ['team_lists', 'added_by'],
+    ['team_contests', 'added_by'], ['polls', 'uid'], ['poll_votes', 'uid'], ['checkins', 'uid'],
+    ['uid_reserved', 'uid'], ['sessions', 'uid'], ['quotes', 'created_by'],
+  ],
+  problems: [
+    ['testcases', 'problem_id'], ['problem_files', 'problem_id'], ['submissions', 'problem_id'],
+    ['articles', 'problem_id'], ['discussions', 'problem_id'], ['problem_list_items', 'problem_id'],
+    ['hacks', 'problem_id'], ['tickets', 'problem_id'], ['team_problems', 'problem_id'],
+  ],
+  contests: [
+    ['submissions', 'contest_id'], ['rating_history', 'contest_id'], ['hacks', 'contest_id'],
+    ['vp_sessions', 'contest_id'], ['tickets', 'contest_id'], ['contest_signups', 'contest_id'],
+    ['contest_managers', 'contest_id'], ['contest_cheats', 'contest_id'], ['team_contests', 'contest_id'],
+  ],
+  submissions: [['hacks', 'sid']],
+  discussions: [['discussion_replies', 'post_id']],
+  articles: [['tickets', 'article_id']],
+  tickets: [['ticket_replies', 'ticket_id'], ['tickets', 'parent_id']],
+  problem_lists: [['problem_list_items', 'list_id'], ['team_lists', 'list_id']],
+};
+
+function tableHasColumn(table, col) {
+  try { return db.prepare(`PRAGMA table_info(${table})`).all().some(r => r.name === col); } catch { return false; }
 }
 
-export function renumberAll() {
-  const primary = [
-    ['users', 'uid'], ['problems', 'id'], ['contests', 'id'], ['submissions', 'id'],
-    ['discussions', 'id'], ['articles', 'id'], ['tickets', 'id'], ['notifications', 'id'],
-    ['punishments', 'id'], ['tags', 'id'], ['problem_lists', 'id'],
-  ];
+function remapColumn(table, col, mapping) {
+  if (!tableHasColumn(table, col) || !mapping.size) return 0;
+  let n = 0;
+  // 两段式：先把旧编号停放到负数，再写入新编号，避免 a→b、b→c 链式误替换。
+  for (const old of mapping.keys()) {
+    if (old > 0) n += db.prepare(`UPDATE ${table} SET ${col}=? WHERE ${col}=?`).run(-old, old).changes;
+  }
+  for (const [old, next] of mapping) {
+    if (old > 0) n += db.prepare(`UPDATE ${table} SET ${col}=? WHERE ${col}=?`).run(next, -old).changes;
+  }
+  return n;
+}
+
+function remapContestProblems(mapping) {
+  if (!mapping.size) return;
+  for (const ct of db.prepare('SELECT id,problem_ids FROM contests').all()) {
+    const raw = String(ct.problem_ids || '');
+    if (!raw) continue;
+    const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
+    const next = parts.map(s => { const n = Number(s); return mapping.has(n) ? String(mapping.get(n)) : s; });
+    if (next.join(',') !== parts.join(',')) db.prepare('UPDATE contests SET problem_ids=? WHERE id=?').run(next.join(','), ct.id);
+  }
+}
+
+export function shiftOptions() {
+  return SHIFT_KINDS.map(([key, label, table]) => {
+    let count = 0;
+    try { count = db.prepare(`SELECT COUNT(*) n FROM ${table}`).get().n; } catch { /* ignore */ }
+    return { key, label, count };
+  });
+}
+
+export async function backupBeforeShift() {
+  const stamp = nowStr().replace(/[-: ]/g, '_');
+  const dest = path.join(DATA, `oj_before_shift_${stamp}.db`);
+  await db.backup(dest);
+  return path.basename(dest);
+}
+
+export function renumberSelected(kinds) {
+  const keys = Array.isArray(kinds) ? [...new Set(kinds.map(k => String(k || '').trim()).filter(Boolean))] : [];
+  if (!keys.length) throw new ValueError('请至少选择一项要前移的数据');
+  for (const k of keys) if (!SHIFT_KIND_MAP.has(k)) throw new ValueError(`未知的前移项：${k}`);
   const maps = {};
+  for (const key of keys) {
+    const [, , table, pk] = SHIFT_KIND_MAP.get(key);
+    const m = new Map();
+    const rows = db.prepare(`SELECT ${pk} id FROM ${table} ORDER BY ${pk}`).all();
+    rows.forEach((r, i) => { m.set(Number(r.id), i + 1); });
+    maps[key] = m;
+  }
   const shifted = {};
   db.transaction(() => {
-    for (const [table, key] of primary) {
-      maps[table] = mapping(table, key);
-      const tmp = table + '_rn_tmp';
-      db.prepare(`UPDATE ${table} SET ${key}=${key}+1000000`).run();
-      for (const [old, next] of maps[table]) db.prepare(`UPDATE ${table} SET ${key}=? WHERE ${key}=?`).run(next, old + 1000000);
-      shifted[table] = maps[table].size;
-      void tmp;
-    }
-    for (const [table, col, refTable, refKey] of SHIFT_MAP) {
-      const m = maps[refTable];
-      if (!m) continue;
-      for (const [old, next] of m) {
-        try { db.prepare(`UPDATE ${table} SET ${col}=? WHERE ${col}=?`).run(next, old); } catch { /* ignore */ }
+    // 1) 先改所有受影响的外键引用（映射基于旧主键，因此必须在主键重排前完成）。
+    for (const key of keys) {
+      const mapping = maps[key];
+      for (const [table, col] of (SHIFT_REFS[key] || [])) {
+        try { remapColumn(table, col, mapping); } catch { /* table/column may be absent */ }
       }
+      if (key === 'problems') { try { remapContestProblems(mapping); } catch { /* ignore */ } }
     }
-    for (const ct of db.prepare('SELECT id,problem_ids FROM contests').all()) {
-      const pm = maps.problems;
-      const ids = String(ct.problem_ids || '').split(',').map(s => s.trim()).filter(Boolean)
-        .map(s => pm.get(Number(s))).filter(Boolean);
-      db.prepare('UPDATE contests SET problem_ids=? WHERE id=?').run(ids.join(','), ct.id);
+    // 2) 主键重排：先 +1000000 暂存，再写回 1..N。
+    for (const key of keys) {
+      const [, , table, pk] = SHIFT_KIND_MAP.get(key);
+      db.prepare(`UPDATE ${table} SET ${pk}=${pk}+1000000`).run();
+      for (const [old, next] of maps[key]) {
+        db.prepare(`UPDATE ${table} SET ${pk}=? WHERE ${pk}=?`).run(next, old + 1000000);
+      }
+      shifted[key] = maps[key].size;
     }
-    for (const table of primary.map(p => p[0])) {
+    // 3) 自增计数器对齐到新的最大编号。
+    for (const key of keys) {
+      const [, , table, pk] = SHIFT_KIND_MAP.get(key);
       try {
-        const key = table === 'users' ? 'uid' : 'id';
-        const mx = db.prepare(`SELECT COALESCE(MAX(${key}),0) n FROM ${table}`).get().n;
-        db.prepare('UPDATE sqlite_sequence SET seq=? WHERE name=?').run(mx, table);
+        const mx = db.prepare(`SELECT COALESCE(MAX(${pk}),0) n FROM ${table}`).get().n;
+        const upd = db.prepare('UPDATE sqlite_sequence SET seq=? WHERE name=?').run(mx, table);
+        if (!upd.changes) db.prepare('INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)').run(table, mx);
       } catch { /* ignore */ }
     }
   })();
-  renameDataDirs(maps.users, maps.problems, maps.submissions);
+  renameDataDirs(maps.users || new Map(), maps.problems || new Map(), maps.submissions || new Map());
   return shifted;
+}
+
+// 兼容旧调用：默认全部项目。
+export function renumberAll() {
+  return renumberSelected(SHIFT_KINDS.map(k => k[0]));
 }
 
 function renameDataDirs(users, problems, subs) {
@@ -363,6 +446,7 @@ function renameDataDirs(users, problems, subs) {
   const pp = [];
   for (const [old, next] of problems) if (old !== next) pp.push([path.join(PROBLEMS_DIR, String(old)), path.join(PROBLEMS_DIR, String(next))]);
   twoPhase(pp);
+  void subs;
 }
 
 // ---------- Bulk rejudge ----------

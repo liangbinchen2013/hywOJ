@@ -60,11 +60,17 @@ export function guzhiColorClass(guzhi) {
   return 'gray';
 }
 
+// 「藏紫」：管理员可开启 hide_purple，隐藏紫名与专属标签，改按估值颜色渲染。
 export function userNameClass(user) {
   if (!user) return 'gray';
   if (user.is_cheater) return 'brown';
-  if (userLevel(user) !== 'user') return 'purple';
+  if (userLevel(user) !== 'user' && !Number(user.hide_purple || 0)) return 'purple';
   return guzhiColorClass(user.guzhi);
+}
+
+export function userTag(user) {
+  if (!user) return '';
+  return userLevel(user) !== 'user' && !Number(user.hide_purple || 0) ? (user.tag || '') : '';
 }
 
 export function permCount(user) { return popcount(permMask(user) & GRANTABLE_MASK); }

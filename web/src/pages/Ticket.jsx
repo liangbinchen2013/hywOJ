@@ -4,7 +4,7 @@ import { get, post } from '../api.js';
 import { useApp } from '../context.jsx';
 import { Card, UserLink, MdEditor, Pager, LoadError } from '../components/Common.jsx';
 import { Markdown } from '../components/Markdown.jsx';
-import { ticketKindLabel, ticketStatusInfo, isTicketClosed } from '../tickets.js';
+import { ticketKindLabel, ticketStatusInfo, TICKET_STATUS } from '../tickets.js';
 import { appConfirm } from '../alert.js';
 
 export default function Ticket() {
@@ -15,12 +15,15 @@ export default function Ticket() {
   const [content, setContent] = useState('');
   const [childId, setChildId] = useState('');
   const [page, setPage] = useState(1);
+  const [statusSel, setStatusSel] = useState('');
+  const [note, setNote] = useState('');
 
   const load = () => {
     setLoadError(null);
     return get(`/tickets/${id}?page=${page}`).then(r => { setData(r); setLoadError(null); }).catch(e => { setData(null); setLoadError(e); });
   };
   useEffect(() => { load(); }, [id, page]);
+  useEffect(() => { if (data?.ticket) setStatusSel(data.ticket.status || 'open'); }, [data?.ticket?.id, data?.ticket?.status]);
 
   async function linkChild() {
     if (!childId.trim()) return;
@@ -43,24 +46,24 @@ export default function Ticket() {
     } catch (e) { toast(e.message, 'error'); }
   }
   async function setStatus(status) {
-    try { await post(`/tickets/${id}/status`, { status }); toast('已更新', 'success'); load(); }
+    try { await post(`/tickets/${id}/status`, { status, note }); setNote(''); toast('已更新', 'success'); load(); }
     catch (e) { toast(e.message, 'error'); }
   }
 
   if (loadError) return <Card><LoadError error={loadError} onRetry={load} /></Card>;
   if (!data) return <Card>加载中…</Card>;
   const t = data.ticket;
+  const canManageTicket = !!(me && ['admin', 'senior', 'super'].includes(me.level) && (me.level === 'super' || me.perms?.ticket));
   return <div>
-    <Card title={`工单 #${t.id} · ${t.title}`} extra={<div className="row">
+    <Card title={`工单 #${t.id} · ${t.title}`} extra={<div className="row wrap">
       <span className={`tag ${ticketStatusInfo(t.status).cls}`}>{ticketStatusInfo(t.status).label}</span>
       {data.can_author_edit && <a className="btn sm" href={`/ticket/${id}/edit`} target="_blank" rel="noreferrer">修改工单</a>}
-      {['admin', 'senior', 'super'].includes(me?.level) && (isTicketClosed(t.status)
-        ? <button className="btn sm" onClick={() => setStatus('open')}>重新打开</button>
-        : <>
-          <button className="btn sm" onClick={() => setStatus('done')}>标记完成</button>
-          <button className="btn sm" onClick={() => setStatus('rejected')}>驳回</button>
-          <button className="btn sm" onClick={() => setStatus('closed')}>关闭</button>
-        </>)}
+      {canManageTicket && <>
+        <select className="select" style={{ width: 108 }} value={statusSel} onChange={e => setStatusSel(e.target.value)} title="修改工单状态">
+          {Object.entries(TICKET_STATUS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+        </select>
+        <button className="btn sm primary" disabled={!statusSel || statusSel === t.status} onClick={() => setStatus(statusSel)}>保存状态</button>
+      </>}
       {['permission', 'perm'].includes(t.kind) && me?.perms?.ticket && <button className="btn sm primary" onClick={async () => {
         try { const r = await post(`/tickets/${id}/approve-perm`, {}); toast(r.message, 'success'); load(); }
         catch (e) { toast(e.message, 'error'); }
@@ -74,6 +77,11 @@ export default function Ticket() {
         catch (e) { toast(e.message, 'error'); }
       }}>通过文章审核</button>}
     </div>}>
+      {canManageTicket && <div className="row wrap" style={{ marginBottom: 12 }}>
+        <input className="input" style={{ flex: 1, minWidth: 200, maxWidth: 420 }} maxLength={500}
+          placeholder="处理备注（可选，状态改为完成/驳回/已关闭时会作为管理员回复写入）"
+          value={note} onChange={e => setNote(e.target.value)} />
+      </div>}
       <div className="meta" style={{ marginBottom: 12 }}><UserLink uid={t.uid} name={t.username} /> · {t.created_at} · 类型 {ticketKindLabel(t.kind)}
         {t.author_edited_at && <> · 发布者修改于 {t.author_edited_at}</>}
         {data.can_author_edit === false && Number(me?.uid) === Number(t.uid) && <> · 本工单今天已修改过，明天可再次修改</>}

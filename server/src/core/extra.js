@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { difficultyLevelOf } from '../difficulty.js';
+import { difficultyLevelOf, normalizeDifficulty } from '../difficulty.js';
 import path from 'node:path';
 import { db } from '../db.js';
 import { USERS_DIR } from '../config.js';
@@ -285,6 +285,35 @@ export function guzhiRank(limit = 100) {
 
 export function ratingHistory(uid, limit = 200) {
   return db.prepare('SELECT * FROM rating_history WHERE uid=? ORDER BY id DESC LIMIT ?').all(intOr(uid), Math.min(500, Math.max(1, intOr(limit, 200))));
+}
+
+// 个人主页「练习」：近 180 天每日 AC 数与已通过题目（后者仅本人 / 有管理权限者可见）。
+export function userPracticeStats(uid, { days = 180, includePassed = false } = {}) {
+  uid = intOr(uid);
+  if (!userRow(uid)) throw new ValueError('用户不存在');
+  const n = Math.min(366, Math.max(1, intOr(days, 180)));
+  const fmt = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - (n - 1));
+  const since = fmt(start);
+  const dailyRows = db.prepare(`SELECT substr(created_at,1,10) d, COUNT(*) n FROM submissions
+    WHERE uid=? AND status='AC' AND substr(created_at,1,10)>=? GROUP BY d`).all(uid, since);
+  const map = new Map(dailyRows.map(r => [r.d, r.n]));
+  const daily = [];
+  for (let i = 0; i < n; i++) {
+    const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
+    const key = fmt(d);
+    daily.push({ date: key, count: map.get(key) || 0 });
+  }
+  let passed = null;
+  if (includePassed) {
+    passed = db.prepare(`SELECT DISTINCT p.id,p.title,p.difficulty FROM submissions s
+      JOIN problems p ON s.problem_id=p.id WHERE s.uid=? AND s.status='AC' ORDER BY p.id`).all(uid)
+      .map(p => ({ ...p, difficulty: normalizeDifficulty(p.difficulty) }))
+      .sort((a, b) => difficultyLevelOf(a.difficulty) - difficultyLevelOf(b.difficulty) || a.id - b.id);
+  }
+  return { daily, passed, days: n, total_ac: daily.reduce((a, b) => a + b.count, 0) };
 }
 
 export { contestSolutionBlock } from './contestHide.js';

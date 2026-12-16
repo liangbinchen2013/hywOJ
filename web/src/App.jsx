@@ -389,7 +389,15 @@ export default function App() {
   const refresh = useCallback(async () => {
     try {
       const [s, m] = await Promise.all([get('/site'), get('/me')]);
-      setSite(s); setMe(m.me);
+      // 随机名言只在首次加载时取一次；WebSocket 重连/通知触发的 /site 刷新不换掉当前名言，避免首页闪变。
+      setSite(prev => {
+        if (!prev) return s;
+        const merged = { ...s };
+        if (prev.quote) merged.quote = prev.quote;
+        if (prev.quotes_by_kind) merged.quotes_by_kind = prev.quotes_by_kind;
+        return merged;
+      });
+      setMe(m.me);
     } catch (e) { showToast(e.message, 'error'); }
     finally { setReady(true); }
   }, [showToast]);

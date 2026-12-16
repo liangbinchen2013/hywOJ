@@ -4,24 +4,24 @@ import { ok, fail, needLogin, needPerm, parseId } from './router.js';
 import { db, setting } from '../db.js';
 import { SNAPSHOT_DIR } from '../config.js';
 import { nowStr, intOr, ValueError } from '../util.js';
-import { hasPerm, isSuperUser, userRow, userNameClass, userLevel, getPermInfo, PERMISSIONS } from '../auth.js';
+import { hasPerm, isSuperUser, userRow, userNameClass, userTag, userLevel, getPermInfo, PERMISSIONS } from '../auth.js';
 
 // 权限 key → 中文名，管理名单展示用。
 const PERM_NAME = Object.fromEntries(PERMISSIONS.map(p => [p.key, p.name]));
 import { publicUser } from '../core/users.js';
 import {
   renameSelf, adminRenameUser, deactivate, punishments, usersWithIp, uidBulk,
-  calcGuzhi, ensureGuzhi, guzhiRank, ratingHistory, contestSolutionBlock,
+  calcGuzhi, ensureGuzhi, guzhiRank, ratingHistory, userPracticeStats, contestSolutionBlock,
   resetVp, approvePermTicket, approvePublishTicket,
   updateProblemList, deleteProblemList, addListItem, removeListItem, reorderListItems,
 } from '../core/extra.js';
 import {
   jobCreate, jobProgress, jobFinish, jobSnapshot, buildSnapshot, importSnapshot,
-  jobBusy, repoInfo, runUpdate, scheduleRestart, renumberAll, startRejudgeJob,
+  jobBusy, repoInfo, runUpdate, scheduleRestart, renumberSelected, renumberAll, shiftOptions, backupBeforeShift, startRejudgeJob,
   sandboxBench,
 } from '../core/maintenance.js';
 import { getContest } from '../core/contests.js';
-import { auditArticle } from '../core/content.js';
+import { auditArticle, listUserArticles } from '../core/content.js';
 
 function superOnly(ctx) {
   if (!isSuperUser(ctx.user)) fail('只有超级管理员可以执行此操作', 403);
@@ -50,6 +50,12 @@ export function registerExtraRoutes(r) {
   r.get('/api/guzhi', ctx => ok({ rows: guzhiRank(ctx.query.limit) }));
   r.get('/api/users/:uid/guzhi', ctx => ok(ensureGuzhi(parseId(ctx, 'uid'), ctx.query.force === '1')));
   r.get('/api/users/:uid/rating-history', ctx => ok({ rows: ratingHistory(parseId(ctx, 'uid'), intOr(ctx.query.limit, 200)) }));
+  r.get('/api/users/:uid/practice', ctx => {
+    const uid = parseId(ctx, 'uid');
+    const includePassed = !!(ctx.user && (Number(ctx.user.uid) === uid || hasPerm(ctx.user, 'ticket')));
+    return ok(userPracticeStats(uid, { days: ctx.query.days || 180, includePassed }));
+  });
+  r.get('/api/users/:uid/articles', ctx => ok({ articles: listUserArticles(parseId(ctx, 'uid'), ctx.user) }));
   r.get('/api/users/:uid/punishments', ctx => { ticketPerm(ctx); return ok({ rows: punishments(parseId(ctx, 'uid'), ctx.query.limit) }); });
   r.get('/api/users/with-ip', ctx => { needPerm(ctx, 'ticket'); return ok({ rows: usersWithIp() }); });
   // 批量取用户展示信息：头像 + 用户名颜色（按估值渲染），
@@ -58,8 +64,8 @@ export function registerExtraRoutes(r) {
     const ids = String(ctx.query.uids || '').split(',')
       .map(x => Number(x)).filter(n => Number.isInteger(n) && n > 0).slice(0, 200);
     if (!ids.length) return ok({ users: [] });
-    const rows = db.prepare(`SELECT uid,avatar,is_cheater,is_admin,is_senior,perm_mask,guzhi,tag FROM users WHERE uid IN (${ids.map(() => '?').join(',')})`).all(...ids);
-    return ok({ users: rows.map(r => ({ uid: r.uid, avatar: r.avatar || '', name_class: userNameClass(r), tag: userLevel(r) !== 'user' ? (r.tag || '') : '' })) });
+    const rows = db.prepare(`SELECT uid,avatar,is_cheater,is_admin,is_senior,perm_mask,perm_problem,perm_contest,perm_discuss,perm_user,perm_ticket,perm_solution,perm_rejudge,perm_submit,perm_backup,perm_grant,is_senior,hide_purple,guzhi,tag FROM users WHERE uid IN (${ids.map(() => '?').join(',')})`).all(...ids);
+    return ok({ users: rows.map(r => ({ uid: r.uid, avatar: r.avatar || '', name_class: userNameClass(r), tag: userTag(r) })) });
   });
 
   // 底栏静态页文案（帮助中心 / 用户协议 / 隐私政策），超管在站点设置里维护。
@@ -71,7 +77,7 @@ export function registerExtraRoutes(r) {
 
   // 管理名单：所有持管理权限的成员（超管 / 高级管理 / 管理员），带身份与权限项。
   r.get('/api/staff', ctx => {
-    const rows = db.prepare(`SELECT uid,username,nickname,avatar,rating,is_admin,is_senior,is_cheater,perm_mask,guzhi,
+    const rows = db.prepare(`SELECT uid,username,nickname,avatar,rating,is_admin,is_senior,is_cheater,perm_mask,guzhi,hide_purple,
         perm_problem,perm_contest,perm_discuss,perm_user,perm_ticket,perm_solution,perm_rejudge,perm_submit,perm_backup,perm_grant
       FROM users
       WHERE uid=1 OR is_admin=1 OR is_senior=1 OR COALESCE(perm_mask,0)<>0
@@ -269,12 +275,22 @@ export function registerExtraRoutes(r) {
     scheduleRestart(3);
     return ok({ message: '服务将在几秒后重启' });
   });
-  r.post('/api/admin/shift-ids', ctx => {
+  r.get('/api/admin/shift-options', ctx => {
+    superOnly(ctx);
+    return ok({ options: shiftOptions() });
+  });
+  r.post('/api/admin/shift-ids', async ctx => {
     superOnly(ctx);
     if (String(ctx.body.password) !== '数据前移') fail('口令不正确', 403);
-    const result = renumberAll();
+    // items 缺省时保持旧行为（全部项目）；显式传空数组则拒绝。
+    const items = ctx.body.items === undefined ? undefined : ctx.body.items;
+    const kinds = items === undefined ? undefined : (Array.isArray(items) ? items : []);
+    if (kinds && !kinds.length) fail('请至少选择一项要前移的数据', 400);
+    let backup = '';
+    try { backup = await backupBeforeShift(); } catch (e) { fail('备份数据库失败：' + e.message, 500); }
+    const result = kinds === undefined ? renumberAll() : renumberSelected(kinds);
     try { db.exec('VACUUM'); } catch { /* ignore VACUUM failures */ }
-    return ok({ result });
+    return ok({ result, backup });
   });
   r.get('/api/admin/sandbox-bench', ctx => { needPerm(ctx, 'rejudge'); return ok(sandboxBench()); });
 

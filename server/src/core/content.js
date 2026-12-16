@@ -169,6 +169,23 @@ export function listArticles({ category = '', q = '', page = 1, size = 20, inclu
   return { total, page: p, size: s, articles: rows };
 }
 
+// 个人主页「专栏」：某用户可见的文章列表（未通过审核/私有仅作者与有权限者可见）。
+export function listUserArticles(uid, viewer = null) {
+  const target = intOr(uid);
+  const self = !!viewer && Number(viewer.uid) === target;
+  const mgr = !!viewer && (hasPerm(viewer, 'solution') || hasPerm(viewer, 'discuss'));
+  const hidden = contestHiddenProblemIds(viewer);
+  const rows = db.prepare(`SELECT id,title,category,problem_id,views,audit_status,domain,created_at
+    FROM articles WHERE uid=? ORDER BY id DESC`).all(target);
+  return rows.filter(a => {
+    if (self || mgr) return true;
+    if (!['', 'approved'].includes(String(a.audit_status || ''))) return false;
+    if (a.domain === 'private') return false;
+    if (a.category === 'solution' && intOr(a.problem_id) && hidden.has(Number(a.problem_id))) return false;
+    return true;
+  }).slice(0, 100);
+}
+
 export function getArticle(id, user, { raw = false } = {}) {
   const a = db.prepare('SELECT * FROM articles WHERE id=?').get(intOr(id));
   if (!a) throw new ValueError('文章不存在');
@@ -389,13 +406,26 @@ export function unlinkChildTicket(user, parentId, childId) {
   return true;
 }
 
-export function setTicketStatus(user, id, status) {
+export function setTicketStatus(user, id, status, note = '') {
   if (!hasPerm(user, 'ticket')) throw new ValueError('只有工单管理员可以操作');
   if (!['open', 'processing', 'done', 'rejected', 'closed'].includes(status)) throw new ValueError('无效状态');
   // Status flows downward only: changing a child never changes its mother.
   const ids = ticketSubtreeIds(db, id);
+  if (!ids.length) throw new ValueError('工单不存在');
   const ph = ids.map(() => '?').join(',');
-  db.prepare(`UPDATE tickets SET status=?,updated_at=? WHERE id IN (${ph})`).run(status, nowStr(), ...ids);
+  const text = String(note || '').trim().slice(0, 100000);
+  db.transaction(() => {
+    db.prepare(`UPDATE tickets SET status=?,updated_at=? WHERE id IN (${ph})`).run(status, nowStr(), ...ids);
+    // 关闭类状态（完成/驳回/已关闭）可附带一条处理备注，同步写入整棵工单树（与 v2 一致）。
+    if (text && ['done', 'rejected', 'closed'].includes(status)) {
+      for (const tid of ids) {
+        const latest = db.prepare('SELECT content FROM ticket_replies WHERE ticket_id=? ORDER BY id DESC LIMIT 1').get(tid);
+        if (latest && latest.content === text) continue;
+        db.prepare('INSERT INTO ticket_replies(ticket_id,uid,username,is_admin,content,created_at) VALUES(?,?,?,?,?,?)')
+          .run(tid, user.uid, user.username, 1, text, nowStr());
+      }
+    }
+  })();
   return true;
 }
 

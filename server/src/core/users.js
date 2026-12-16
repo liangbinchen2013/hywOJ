@@ -3,7 +3,7 @@ import path from 'node:path';
 import { db, now } from '../db.js';
 import { hashPassword, verifyPassword, nowStr, isLanIp, ValueError, intOr } from '../util.js';
 import { USERS_DIR } from '../config.js';
-import { userRow, hasPerm, uidBanned, notify, manageGuard, isPrivateIp, permMask, userLevel, getPermInfo, userNameClass } from '../auth.js';
+import { userRow, hasPerm, uidBanned, notify, manageGuard, isPrivateIp, permMask, userLevel, getPermInfo, userNameClass, userTag } from '../auth.js';
 import { permsObject, SUPERADMIN_BIT, ALL_PERM_MASK } from '../permissions.js';
 import { setting } from '../db.js';
 import { assertNoSensitive } from './sensitive.js';
@@ -78,7 +78,7 @@ export function publicUser(u) {
     pm_off: !!Number(u.pm_off || 0),
     rating: u.rating ?? 1500, rating_max: u.rating_max ?? 1500,
     guzhi: u.guzhi ?? 0, name_class: userNameClass(u),
-    tag: userLevel(u) !== 'user' ? (u.tag || '') : '',
+    tag: userTag(u), hide_purple: !!Number(u.hide_purple || 0),
     created_at: u.created_at, home_text: u.home_text || '',
     level: userLevel(u),
     perm_mask: permMask(u),
@@ -140,6 +140,14 @@ export function updateProfile(uid, patch) {
   }
   assertNoSensitive(u, nickname, homeText, avatar);
   db.prepare('UPDATE users SET nickname=?,home_text=?,avatar=?,tag=? WHERE uid=?').run(nickname, homeText, avatar, tag, uid);
+  return publicUser(userRow(uid));
+}
+
+export function setHidePurple(uid, on) {
+  const u = userRow(uid);
+  if (!u) throw new ValueError('用户不存在');
+  const val = userLevel(u) !== 'user' && (on === true || on === 1 || on === '1') ? 1 : 0;
+  db.prepare('UPDATE users SET hide_purple=? WHERE uid=?').run(val, uid);
   return publicUser(userRow(uid));
 }
 

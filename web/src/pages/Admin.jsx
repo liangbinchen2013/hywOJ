@@ -71,6 +71,9 @@ export default function Admin() {
   const [updateInfo, setUpdateInfo] = useState(null);
   const [updateForm, setUpdateForm] = useState({ repo: '', password: '' });
   const [shiftPw, setShiftPw] = useState('');
+  const [shiftOptions, setShiftOptions] = useState([]);
+  const [shiftSel, setShiftSel] = useState([]);
+  const [shiftMsg, setShiftMsg] = useState('');
   const [importFile, setImportFile] = useState(null);
   const [importPw, setImportPw] = useState('');
   const [serverSnap, setServerSnap] = useState('');
@@ -116,7 +119,15 @@ export default function Admin() {
       if (t === 'site') setQuotes((await get('/quotes')).quotes || []);
       if (t === 'links') setLinks((await get('/admin/links')).links || []);
       if (t === 'docs') setDocsContent(await get('/admin/docs-content'));
-      if (t === 'settings') setSettings((await get('/admin/settings')).settings || {});
+      if (t === 'settings') {
+        setSettings((await get('/admin/settings')).settings || {});
+        const opts = (await get('/admin/shift-options')).options || [];
+        setShiftOptions(opts);
+        setShiftSel(prev => {
+          const valid = prev.filter(k => opts.some(o => o.key === k));
+          return valid.length ? valid : opts.map(o => o.key);
+        });
+      }
       setLoaded(prev => ({ ...prev, [t]: true }));
     } catch (e) {
       setLoadErrors(prev => ({ ...prev, [t]: e }));
@@ -880,15 +891,39 @@ export default function Admin() {
         <button className="btn primary" onClick={() => call(() => post('/admin/settings', settings), '设置已保存')}>保存设置</button>
 
         <div className="divider" />
-        <h3 style={{ marginTop: 0 }}>全站编号前移</h3>
-        <p className="meta">把用户、题目、比赛、提交等编号压紧为连续的 1..N，并同步改写所有引用；执行前会自动备份数据库。该操作影响面很大，请确认后再执行。</p>
+        <h3 style={{ marginTop: 0 }}>数据前移（全站编号压缩）</h3>
+        <p className="meta">勾选要前移的项目，把它们的编号压紧为连续的 1..N，并同步改写所有引用与磁盘目录；执行前会自动备份数据库到 data/。该操作影响面较大，请确认后再执行。</p>
+        <div className="row wrap" style={{ gap: 10, marginBottom: 10 }}>
+          {shiftOptions.map(o => {
+            const on = shiftSel.includes(o.key);
+            return <label key={o.key} className="row" style={{ gap: 5, cursor: 'pointer' }}>
+              <input type="checkbox" checked={on} onChange={() => setShiftSel(prev => on ? prev.filter(x => x !== o.key) : [...prev, o.key])} />
+              <span>{o.label}</span><span className="meta">({o.count})</span>
+            </label>;
+          })}
+          {!shiftOptions.length && <span className="meta">正在加载可前移项…</span>}
+        </div>
+        <div className="row wrap" style={{ marginBottom: 10 }}>
+          <button className="btn sm ghost" onClick={() => setShiftSel(shiftOptions.map(o => o.key))}>全选</button>
+          <button className="btn sm ghost" onClick={() => setShiftSel([])}>清空</button>
+          <span className="meta">已选 {shiftSel.length} 项</span>
+        </div>
         <div className="row wrap">
           <input className="input" placeholder="口令：数据前移" value={shiftPw} onChange={e => setShiftPw(e.target.value)} />
-          <button className="btn danger" disabled={shiftPw !== '数据前移'} onClick={async () => {
-            try { const r = await post('/admin/shift-ids', { password: shiftPw }); toast('编号前移完成', 'success'); setShiftPw(''); console.log(r.result); }
-            catch (e) { toast(e.message, 'error'); }
+          <button className="btn danger" disabled={shiftPw !== '数据前移' || !shiftSel.length} onClick={async () => {
+            const labels = Object.fromEntries(shiftOptions.map(o => [o.key, o.label]));
+            if (!(await appConfirm(`确定对选中的 ${shiftSel.length} 项执行数据前移（${shiftSel.map(k => labels[k] || k).join('、')}）？编号会整体重排且不可逆。`, { title: '数据前移', danger: true, confirmText: '执行前移' }))) return;
+            try {
+              const r = await post('/admin/shift-ids', { password: shiftPw, items: shiftSel });
+              const done = Object.entries(r.result || {}).map(([k, n]) => `${labels[k] || k} ${n} 条`).join('、');
+              setShiftMsg(`编号前移完成：${done || '无变更'}${r.backup ? `；已备份为 data/${r.backup}` : ''}`);
+              toast('编号前移完成', 'success');
+              setShiftPw('');
+              loadTab('settings');
+            } catch (e) { toast(e.message, 'error'); }
           }}>执行前移</button>
         </div>
+        {shiftMsg && <div className="meta" style={{ marginTop: 8 }}>{shiftMsg}</div>}
       </Card>}
       </>}
     </div>

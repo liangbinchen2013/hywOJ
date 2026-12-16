@@ -97,7 +97,8 @@ export default function Home() {
     setFieldIntensity(FIELD_INTENSITY[v ? 'typing' : 'focused']);
   };
   // 名言按主题偏好取「金句」或「梗」，该类型未配置时回退到随机一条。
-  const heroQuote = site?.quotes_by_kind?.[quoteKind] || site?.quote || { text: '路漫漫其修远兮，吾将上下而求索。', author: '屈原' };
+  // site 未返回前先显示占位骨架，避免先弹出默认名言、加载完再更换造成闪变。
+  const heroQuote = site ? (site.quotes_by_kind?.[quoteKind] || site.quote || null) : null;
   return (
     <div>
       <div className="hero-grid">
@@ -152,8 +153,13 @@ export default function Home() {
           </motion.div>
 
           <motion.div className="hero-quote-card" initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: .4, delay: .08 }}>
-            <div className="hero-quote">“{heroQuote.text}”</div>
-            <div className="hero-quote-author meta">— {heroQuote.author || '佚名'}</div>
+            {heroQuote ? <>
+              <div className="hero-quote">“{heroQuote.text}”</div>
+              <div className="hero-quote-author meta">— {heroQuote.author || '佚名'}</div>
+            </> : <>
+              <div className="hero-quote-skeleton" aria-hidden="true" />
+              <div className="hero-quote-skeleton short" aria-hidden="true" />
+            </>}
           </motion.div>
         </div>
       </div>

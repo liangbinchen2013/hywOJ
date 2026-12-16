@@ -1,7 +1,7 @@
 import { db, setting } from '../db.js';
 import { nowStr } from '../util.js';
-import { register, login as doLogin, publicUser, listUsers, updateProfile, changePassword, notifications, unreadNotifications, markNotificationsRead, registrationOpen, banUser, muteUser, punish, revokePunish, NOTIF_EXCLUDE_SQL } from '../core/users.js';
-import { createSession, deleteSession, cookieHeader, clientIp, ipBanned, currentUser, hasPerm, manageGuard, userLevel, userNameClass } from '../auth.js';
+import { register, login as doLogin, publicUser, listUsers, updateProfile, setHidePurple, changePassword, notifications, unreadNotifications, markNotificationsRead, registrationOpen, banUser, muteUser, punish, revokePunish, NOTIF_EXCLUDE_SQL } from '../core/users.js';
+import { createSession, deleteSession, cookieHeader, clientIp, ipBanned, currentUser, hasPerm, manageGuard, userLevel, userNameClass, userTag } from '../auth.js';
 import { listTags, listTagsWithCount, addTag, updateTag, deleteTag } from '../core/problems.js';
 import { ratingRanking } from '../core/contests.js';
 import { autoSettleRatings } from '../core/contests.js';
@@ -66,6 +66,7 @@ export function registerCoreRoutes(r) {
   r.post('/api/checkin', ctx => ok(doCheckin(needLogin(ctx).uid)));
   r.put('/api/me', ctx => { const u = needLogin(ctx); return ok({ me: updateProfile(u.uid, ctx.body) }); });
   r.post('/api/me/password', ctx => { const u = needLogin(ctx); changePassword(u.uid, ctx.body.old_password, ctx.body.new_password); return ok({ ok: true }); });
+  r.post('/api/me/hide-purple', ctx => { const u = needLogin(ctx); return ok({ ok: true, me: setHidePurple(u.uid, ctx.body?.hide_purple) }); });
   r.post('/api/me/pm', ctx => { const u = needLogin(ctx); const message = setPmOff(u.uid, ctx.body.pm_off === true || ctx.body.pm_off === 1 || ctx.body.pm_off === '1'); return ok({ ok: true, message, me: publicUser({ ...u, pm_off: ctx.body.pm_off ? 1 : 0 }) }); });
 
   r.get('/api/users', ctx => ok(listUsers({ q: ctx.query.q, page: ctx.query.page, size: 20 })));
@@ -74,8 +75,8 @@ export function registerCoreRoutes(r) {
     const names = [...new Set(String(ctx.query.names || '').split(',').map(s => s.trim()).filter(Boolean))].slice(0, 50);
     if (!names.length) return ok({ users: [] });
     const ph = names.map(() => '?').join(',');
-    const rows = db.prepare(`SELECT uid,username,nickname,rating,guzhi,is_admin,is_senior,is_cheater,perm_mask,tag FROM users WHERE username IN (${ph})`).all(...names);
-    return ok({ users: rows.map(u => ({ uid: u.uid, username: u.username, nickname: u.nickname || u.username, rating: u.rating ?? 1500, level: userLevel(u), name_class: userNameClass(u), tag: userLevel(u) !== 'user' ? (u.tag || '') : '' })) });
+    const rows = db.prepare(`SELECT uid,username,nickname,rating,guzhi,is_admin,is_senior,is_cheater,perm_mask,perm_problem,perm_contest,perm_discuss,perm_user,perm_ticket,perm_solution,perm_rejudge,perm_submit,perm_backup,perm_grant,hide_purple,tag FROM users WHERE username IN (${ph})`).all(...names);
+    return ok({ users: rows.map(u => ({ uid: u.uid, username: u.username, nickname: u.nickname || u.username, rating: u.rating ?? 1500, level: userLevel(u), name_class: userNameClass(u), tag: userTag(u) })) });
   });
   r.get('/api/users/:uid', ctx => {
     const u = db.prepare('SELECT * FROM users WHERE uid=?').get(parseId(ctx, 'uid'));
