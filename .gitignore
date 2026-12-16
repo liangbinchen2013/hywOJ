@@ -17,3 +17,4 @@ web/dist/
 paintboard/target/
 paintboard/data/
 __pycache__/
+*.miora

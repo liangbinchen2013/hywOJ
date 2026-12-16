@@ -83,6 +83,7 @@ HYWOJ_NPM_REGISTRY=https://registry.npmmirror.com bash install.sh
 | `web/src/` | Vite + React 19 SPA、Framer Motion 转场 |
 | `web/src/pages/Paintboard.jsx` | ❄ 冬日绘版前端（Canvas + WebSocket + Access Key） |
 | `web/src/pages/PaintAdmin.jsx` | ❄ 绘版管理工具组件（嵌入管理面板绘版页签：无冷却绘制、批量获取 Key） |
+| `server/src/core/ownership.js` | 内容所有者白名单配置与查询/转移归属逻辑（仅超管，管理面板「内容归属」页签） |
 | `server/src/core/paintboard.js` | Node 画板实现（画布、PNG 编解码、Token、二进制 WS、快照） |
 | `server/src/core/png.js` | 无依赖的 PNG 编解码（画布快照转 PNG、初始图案解码） |
 | `server/assets/default-logo.png` | 画板初始图案（500 × 100，等比缩放铺满画布并居中） |
@@ -184,10 +185,13 @@ HYWOJ_NPM_REGISTRY=https://registry.npmmirror.com bash install.sh
 
 - 顶栏调色板按钮打开换肤面板：8 套配色预设（默认 / 现代 / 追忆 / 洛谷仓库 / 书卷 / 青松 / 绯樱 / 极夜，移植自 [rusin-dev/lgs-blog](https://github.com/rusin-dev/lgs-blog) 的 luogu.me 风格）与三种显示模式（跟随系统 / 浅色 / 深色）
 - 每套预设含亮暗两套完整语义色板，通过 `--ui-*` 变量映射到全站 CSS（含状态标签、代码块、表格、弹窗的暗色适配）；偏好保存在浏览器 localStorage，刷新后自动生效
+- 换肤面板的「名人名言偏好」可让每位访客选择首页横幅展示哪类一言：金句 / 梗（偏好同样存本机，默认金句）；管理员在管理面板「站点文案」页签可为每条一言设置类型（金句 / 梗，新建默认为金句），首页按访客所选类型随机取一条，未配置该类型时任意取一条
 
 ### 4.6 管理与运维
 
 - 管理面板：概览、用户、提交与重测、讨论管理（置顶 / 改版 / 删除）、题解审核、沙箱、快照、更新、编号前移、站点设置
+- **Cap 人机验证**（超管专属，默认关闭）：管理面板「人机验证」页签配置本机 Cap 服务地址（默认 `http://127.0.0.1:3000`）、站点密钥与密钥后可开启全站访问验证。开启前会探测 3000 端口：检测不到 Cap 服务时禁止开启。开启后所有访客访问任一页面先看到全屏 Cloudflare 风格验证页（底部标注「Cap 人机验证」），由 Cap 的无感 PoW 完成校验，通过后写入 HttpOnly 通行证 Cookie，**1 小时**内不再验证；已登录管理员免验证，避免配置错误把自己锁在门外；若运行期间 Cap 服务宕机，验证门暂时放行以保证站点可用。由于 3000 端口不对公网开放，widget 的 `challenge` / `redeem` 与 `siteverify` 全部由 OJ 后端同源转发（`/cap-api/*`），widget 脚本与 wasm 本地自托管（`/static/cap/*`），不依赖 CDN
+- **内容归属管理**（仅超级管理员）：管理面板「内容归属」页签可把题目、比赛、工单、讨论、专栏、题单、团队、回复、提交等内容的所属者转给任意已注册用户（输入 UID 或用户名查找）。表名与列名由后端白名单固定，不接受前端传入的任意表名；转移归属属于超管专属，持有其他权限位的管理员无法调用
 - 提交管理（独立权限）与重测解耦：结果页「删除此提交」、管理面板批量删提交，同时容错清理代码目录；「重测」只看重测权限，两者互不附带，提交管理无权干涉讨论区
 - 数据快照：后台打包 `data/` 为 `hywoj_data_YYYY-MM-DD.zip`；支持本地分片上传导入与服务器快照就地导入，导入前后校验 + 旧数据模块级替换
 - 在线更新：`git fetch` + `reset --hard`，强制对齐远端；同步后先跑冒烟检查（`node --check` 全部后端源码 + 核心模块导入），任一失败自动回滚到更新前提交且不重载，避免把站点拉死；通过后自动原地重载（无需 sudo / systemctl）
@@ -195,7 +199,7 @@ HYWOJ_NPM_REGISTRY=https://registry.npmmirror.com bash install.sh
 - 全站编号前移：用户 / 题目 / 比赛 / 提交 / 讨论 / 文章 / 工单 / 标签 / 题单 ID 压紧为 1..N，并同步引用与磁盘目录
 - 沙箱基准与自检、评测队列状态、异常日志
 - 分片上传（4 MB/片）、Markdown 预览接口
-- 每 IP 令牌桶限流：默认 10 请求/秒，超出返回 429 与 `Retry-After: 1`；静态资源、健康检查、上传与绘版代理不计入。可用 `HYWOJ_RATE_LIMIT`（0 关闭）与 `HYWOJ_RATE_BURST` 调整
+- 每 IP 令牌桶限流：默认 10 请求/秒，超出返回 429 与 `Retry-After: 1`；静态资源、健康检查、上传、绘版代理与人机验证代理（`/cap-api/*`、`/api/cap/*`）不计入。可用 `HYWOJ_RATE_LIMIT`（0 关闭）与 `HYWOJ_RATE_BURST` 调整
 
 ### 4.6 ❄ 冬日绘版（Node 像素画板）
 
@@ -272,8 +276,12 @@ HYWOJ_NPM_REGISTRY=https://registry.npmmirror.com bash install.sh
 | `HYWOJ_RESTART_CMD` | 空 | 外部重启命令；空则用 Node 原地重启 |
 | `HYWOJ_UPDATE_AUTORELOAD` | `1` | 更新后是否自动重载 |
 | `paint_enabled`（settings 表） | `0` | 画板启用开关，由管理面板控制；不再使用环境变量、也不再需要独立端口 |
+| `HYWOJ_CAP_ENDPOINT` | `http://127.0.0.1:3000` | 本机 Cap 服务地址（仅允许 loopback）；也可在管理面板配置 |
+| `HYWOJ_CAP_SITE_KEY` / `HYWOJ_CAP_SECRET` | 空 | Cap 站点密钥与密钥的初始值；实际以管理面板保存的设置为准 |
 
 画板由 Node 在主进程内实现，无独立配置文件；初始图案为 `server/assets/default-logo.png`，画布/令牌数据位于 `data/paintboard/`。Access Key 由 Node 直接查询主库校验，无需环境变量或内部回环接口。
+
+Cap 人机验证的开关与密钥存于 `settings` 表（`cap_gate_enabled` / `cap_endpoint` / `cap_site_key` / `cap_secret` / `cap_gate_secret`），全部由管理面板「人机验证」页签维护，默认关闭。widget 脚本与 wasm 位于 `static/cap/`，随仓库分发。
 
 服务端本身只需 Node.js 22，无 Python 依赖。评测语言工具链另需 `g++`（C++14 提交）、`python3`（Python 3 提交）与 `bubblewrap`（Linux 沙箱），并执行 `toolchain/build_cqq.sh` 生成 `++g` 与 `ojruns`；细节见 [`toolchain/README.md`](toolchain/README.md)。Windows 下沙箱默认拒绝评测，本地开发可设 `HYWOJ_ALLOW_UNSANDBOXED=1`，但不要对外暴露。
 

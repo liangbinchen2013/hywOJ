@@ -220,8 +220,7 @@ export function submit(user, data, ip = '') {
     .run(uid, user.username, pid, contestId, lang, 'PENDING', 0, nowStr(), vpId || 0);
   const sid = Number(info.lastInsertRowid);
   saveSubmissionCode({ uid, username: user.username, id: sid, language: lang }, code);
-  queue.push({ sid, code, lang, pid, contestId, scoring: p.scoring || 'average', job: { sid, uid, username: user.username, lang } });
-  pump();
+  enqueueJob({ sid, code, language: lang, pid, contestId, scoring: p.scoring || 'average', uid, username: user.username });
   return sid;
 }
 
@@ -246,9 +245,12 @@ async function runJob(job) {
   if (cancelSet.has(job.sid)) return;
   db.prepare("UPDATE submissions SET status='JUDGING' WHERE id=?").run(job.sid);
   const cases = job.cases || casesOf(job.pid);
+  // normalizeJob guarantees `language`; the inline fallback also protects jobs
+  // injected by older callers that still enqueue a raw object.
+  const language = String(job.language || job.lang || '');
   try {
-    const result = await judgeCode(job.code, job.language, cases, job.scoring || 'average',
-      { sid: job.sid, uid: job.uid, username: job.username, lang: job.language, rejudge: job.rejudge });
+    const result = await judgeCode(job.code, language, cases, job.scoring || 'average',
+      { sid: job.sid, uid: job.uid, username: job.username, lang: language, rejudge: job.rejudge });
     db.prepare('UPDATE submissions SET status=?,score=?,runtime=?,detail=? WHERE id=?')
       .run(result.status, result.score || 0, result.runtime || 0, result.detail || '', job.sid);
   } catch (e) {
@@ -269,7 +271,7 @@ export function rejudge(sid) {
   }
   if (!code) return false;
   db.prepare("UPDATE submissions SET status='PENDING',score=0,detail='' WHERE id=?").run(row.id);
-  enqueueJob({ sid: row.id, pid: row.problem_id, code, language: row.language, scoring: p?.scoring || 'average', rejudge: true });
+  enqueueJob({ sid: row.id, pid: row.problem_id, code, language: row.language, scoring: p?.scoring || 'average', uid: row.uid, username: row.username, rejudge: true });
   return true;
 }
 
@@ -290,8 +292,26 @@ export function deleteSubmission(sid, { silent = false } = {}) {
 
 export function drain() { pump(); }
 
+// Canonical job shape. Both submit() and rejudge() funnel through here so a
+// missing/renamed language field can never silently fall through to Python.
+export function normalizeJob(raw = {}) {
+  const inner = raw.job && typeof raw.job === 'object' ? raw.job : {};
+  return {
+    sid: intOr(raw.sid ?? inner.sid),
+    code: String(raw.code ?? ''),
+    language: String(raw.language || raw.lang || inner.language || inner.lang || ''),
+    pid: intOr(raw.pid),
+    contestId: intOr(raw.contestId),
+    scoring: raw.scoring || 'average',
+    uid: intOr(raw.uid ?? inner.uid),
+    username: String(raw.username || inner.username || ''),
+    rejudge: !!raw.rejudge,
+    ...(raw.cases ? { cases: raw.cases } : {}),
+  };
+}
+
 export function enqueueJob(job) {
-  queue.push(job);
+  queue.push(normalizeJob(job));
   setImmediate(pump);
 }
 

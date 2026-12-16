@@ -13,6 +13,7 @@ const TABS = [
   ['discuss', '讨论管理'], ['audits', '题解审核'], ['sandbox', '评测与沙箱'], ['security', '安全'],
   ['snapshots', '数据快照'], ['update', '更新服务'], ['paint', '冬日绘版'], ['links', '友情链接'],
   ['docs', '文档管理'], ['site', '站点文案'], ['sensitive', '敏感词过滤'], ['settings', '站点设置'],
+  ['cap', '人机验证'],
 ];
 
 // Page size is fixed by the server for all paged lists.
@@ -53,6 +54,9 @@ export default function Admin() {
   const [ipForm, setIpForm] = useState({ ip: '', reason: '' });
   const [uidBanForm, setUidBanForm] = useState({ start_uid: '', end_uid: '', reason: '' });
   const [quoteForm, setQuoteForm] = useState({ text: '', author: '', kind: 'saying' });
+  const [capCfg, setCapCfg] = useState(null);
+  const [capForm, setCapForm] = useState({ endpoint: 'http://127.0.0.1:3000', site_key: '', secret: '' });
+  const [capProbe, setCapProbe] = useState(null);
   const [ownerData, setOwnerData] = useState({ kinds: [], items: [], total: 0, page: 1, size: 20, label: '' });
   const [ownerQuery, setOwnerQuery] = useState({ kind: 'problem', q: '', page: 1 });
   const [ownerTarget, setOwnerTarget] = useState('');
@@ -128,6 +132,11 @@ export default function Admin() {
           return valid.length ? valid : opts.map(o => o.key);
         });
       }
+      if (t === 'cap') {
+        const d = await get('/admin/cap');
+        setCapCfg(d);
+        setCapForm(f => ({ ...f, endpoint: d.endpoint || f.endpoint, site_key: d.site_key || '' }));
+      }
       setLoaded(prev => ({ ...prev, [t]: true }));
     } catch (e) {
       setLoadErrors(prev => ({ ...prev, [t]: e }));
@@ -188,7 +197,8 @@ export default function Admin() {
     <Card className="admin-tabs" tight>
       {TABS.filter(([k]) => (k !== 'paint' || me?.perms?.paint || me?.level === 'super')
         && (k !== 'owner' || me?.level === 'super')
-        && (k !== 'docs' || me?.perms?.docs || me?.level === 'super'))
+        && (k !== 'docs' || me?.perms?.docs || me?.level === 'super')
+        && (k !== 'cap' || me?.level === 'super'))
         .map(([k, label]) => <button key={k} className={`btn ${tab === k ? 'primary' : 'ghost'}`} style={{ width: '100%', marginBottom: 5, textAlign: 'left' }} onClick={() => setTab(k)}>{label}</button>)}
     </Card>
 
@@ -756,6 +766,52 @@ export default function Admin() {
         </Card>
         <PaintAdminTools enabled={!!paintStatus?.enabled} />
       </>}
+      {tab === 'cap' && (me?.level === 'super'
+        ? <Card title="人机验证（Cap）" extra={<span className="meta">开启前会检测本机 Cap 服务，未检测到时无法开启</span>}>
+          <p className="meta" style={{ marginTop: 0 }}>
+            访问全站前需通过 Cap 人机验证（全屏 Cloudflare 风格页面），通过后获得有效期 1 小时的通行证。
+            Cap 服务部署在本机，端口不对公网开放，由本站后端转发验证请求。
+          </p>
+          {!loaded.cap ? <Loading /> : <>
+            <div className="row wrap" style={{ gap: 10, marginBottom: 12 }}>
+              <span className={'tag ' + (capCfg?.enabled ? 'green' : 'grey')}>{capCfg?.enabled ? '已开启' : '已关闭'}</span>
+              <span className={'tag ' + (capCfg?.probe?.ok ? 'green' : 'red')}>{capCfg?.probe?.ok ? 'Cap 服务正常' : 'Cap 服务不可用'}</span>
+              <span className="meta">{capCfg?.probe?.detail || ''}</span>
+            </div>
+            <div className="grid cols-3">
+              <label className="field"><span>Cap 服务地址</span>
+                <input className="input" value={capForm.endpoint} onChange={e => setCapForm(f => ({ ...f, endpoint: e.target.value }))} placeholder="http://127.0.0.1:3000" /></label>
+              <label className="field"><span>站点密钥（Site Key）</span>
+                <input className="input" value={capForm.site_key} onChange={e => setCapForm(f => ({ ...f, site_key: e.target.value }))} placeholder="在 capd 控制台创建站点后获取" /></label>
+              <label className="field"><span>密钥（Secret Key）</span>
+                <input className="input" type="password" value={capForm.secret} onChange={e => setCapForm(f => ({ ...f, secret: e.target.value }))} placeholder={capCfg?.secret_set ? '已配置，留空则不修改' : 'sk- 开头'} /></label>
+            </div>
+            <div className="row wrap" style={{ gap: 8, marginTop: 10 }}>
+              <button className="btn sm" onClick={async () => {
+                try {
+                  const r = await post('/admin/cap/config', capForm);
+                  toast('配置已保存', 'success'); setCapCfg({ ...capCfg, ...r }); setCapForm(f => ({ ...f, secret: '' }));
+                } catch (e) { toast(e.message, 'error'); }
+              }}>保存配置</button>
+              <button className="btn sm" onClick={async () => {
+                try { const r = await post('/admin/cap/probe', capForm); setCapProbe(r);
+                  toast(r.probe.ok ? (r.key?.ok ? 'Cap 服务与站点密钥均可用' : 'Cap 服务可用，站点密钥未通过') : r.probe.detail, r.probe.ok ? 'success' : 'error');
+                } catch (e) { toast(e.message, 'error'); }
+              }}>检测服务</button>
+              {!capCfg?.enabled
+                ? <button className="btn primary" onClick={async () => {
+                    try { const r = await post('/admin/cap/enable', capForm); setCapCfg({ ...capCfg, ...r }); toast('人机验证已开启', 'success'); }
+                    catch (e) { toast(e.message, 'error'); }
+                  }}>开启验证</button>
+                : <button className="btn danger" onClick={async () => {
+                    try { const r = await post('/admin/cap/disable', {}); setCapCfg({ ...capCfg, ...r }); toast('人机验证已关闭', 'success'); }
+                    catch (e) { toast(e.message, 'error'); }
+                  }}>关闭验证</button>}
+            </div>
+            {capProbe?.key && <p className="meta" style={{ marginBottom: 0 }}>站点密钥检测：{capProbe.key.ok ? capProbe.key.detail : capProbe.key.detail}</p>}
+          </>}
+        </Card>
+        : <Card><div className="empty">只有超级管理员可以配置人机验证。</div></Card>)}
       {tab === 'site' && <Card title="站点文案 · 名人名言"
         extra={<span className="meta">首页横幅按主题偏好（金句/梗）随机取一条，未配置该类型时任意取一条</span>}>
         <div className="table-wrap"><table className="tbl">

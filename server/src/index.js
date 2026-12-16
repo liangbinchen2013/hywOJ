@@ -5,7 +5,7 @@ import zlib from 'node:zlib';
 import { db, initDb } from './db.js';
 import { PORT, WEB_DIST, MAX_SMALL_BODY, MAX_CHUNK_BODY, MAX_LOGIN_BODY } from './config.js';
 import { parseCookies, nowStr, esc, ValueError } from './util.js';
-import { currentUser, clientIp, ipBanned, isSenior, hasAnyPerm, cookieHeader } from './auth.js';
+import { currentUser, clientIp, ipBanned, isSenior, hasAnyPerm, userLevel, cookieHeader } from './auth.js';
 import { Router, HttpError, ok, fail } from './routes/router.js';
 import { registerCoreRoutes } from './routes/core.js';
 import { registerProblemRoutes } from './routes/problems.js';
@@ -17,6 +17,10 @@ import { registerAdminRoutes } from './routes/admin.js';
 import { registerUploadRoutes } from './routes/upload.js';
 import { registerExtraRoutes } from './routes/extra.js';
 import { registerPaintRoutes } from './routes/paint.js';
+import { registerCapRoutes } from './routes/cap.js';
+import {
+  capGateEnabled, capExempt, capdAvailable, proxyCapAction, gatePageHtml, capConfig, verifyPass,
+} from './capgate.js';
 import { migrateLegacyAccessKeys } from './core/paint.js';
 import { registerTeamRoutes } from './routes/teams.js';
 import { registerPollRoutes } from './routes/polls.js';
@@ -54,6 +58,7 @@ registerAdminRoutes(router);
 registerUploadRoutes(router);
 registerExtraRoutes(router);
 registerPaintRoutes(router);
+registerCapRoutes(router);
 registerTeamRoutes(router);
 registerPollRoutes(router);
 
@@ -275,9 +280,43 @@ const server = http.createServer(async (req, res) => {
     return send(res, 200, 'ok\n', { 'Cache-Control': 'no-store' }, 'text/plain; charset=utf-8');
   }
 
+  // Cap verification gate. The widget's API lives on localhost:3000, which is
+  // closed to the internet, so /cap-api/ relays just challenge/redeem here.
+  if (pathname.startsWith('/cap-api/')) {
+    if (!capGateEnabled()) return send(res, 404, 'Not found', { 'Cache-Control': 'no-store' }, 'text/plain; charset=utf-8', req);
+    const m = /^\/cap-api\/([^/]+)\/(challenge|redeem)$/.exec(pathname);
+    if (!m || req.method !== 'POST') return send(res, 404, 'Not found', { 'Cache-Control': 'no-store' }, 'text/plain; charset=utf-8', req);
+    const body = await readBody(req, MAX_SMALL_BODY);
+    const result = await proxyCapAction(m[1], m[2], body, req.headers['content-type'], url.search);
+    return send(res, result.status, result.body, { 'Content-Type': result.ctype, 'Cache-Control': 'no-store' }, '', req);
+  }
+
+  // Gate every page/API request unless the visitor holds a valid pass. The
+  // challenge page, its self-hosted widget assets and the cap status endpoints
+  // are exempt; otherwise the visitor could never solve the challenge.
+  if (capGateEnabled() && !capExempt(pathname)) {
+    const allowed = await capdAvailable();
+    if (allowed) {
+      const cookies = parseCookies(req.headers.cookie);
+      // Logged-in administrators are exempt so a bad config can always be
+      // turned off from the admin panel without a lockout.
+      const adminUser = currentUser(req);
+      const isAdmin = adminUser && ['admin', 'senior', 'super'].includes(userLevel(adminUser));
+      if (!isAdmin && !verifyPass(cookies.oj_cap_pass, req.headers['user-agent'])) {
+        const acceptsHtml = String(req.headers.accept || '').includes('text/html');
+        if ((req.method === 'GET' || req.method === 'HEAD') && acceptsHtml) {
+          const html = gatePageHtml({ host: String(req.headers.host || ''), siteKey: capConfig().site_key });
+          return send(res, 200, html, { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }, 'text/html; charset=utf-8', req);
+        }
+        return sendJson(res, 401, { error: '请先完成人机验证' }, {}, req);
+      }
+    }
+  }
+
   if (RATE_LIMIT && !pathname.startsWith('/assets/') && !pathname.startsWith('/static/') &&
       !pathname.startsWith('/katex/') && !pathname.startsWith('/codemirror/') &&
-      !pathname.startsWith('/paint-api/') && !pathname.startsWith('/upload/') && !rateAllowed(ip)) {
+      !pathname.startsWith('/paint-api/') && !pathname.startsWith('/cap-api/') &&
+      !pathname.startsWith('/api/cap/') && !pathname.startsWith('/upload/') && !rateAllowed(ip)) {
     return send(res, 429, '请求过于频繁：每个 IP 每秒最多 10 个请求，请稍后再试。\n',
       { 'Retry-After': '1', 'Cache-Control': 'no-store' }, 'text/plain; charset=utf-8', req);
   }
