@@ -3,8 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { BASE, RUN_DIR, ALLOW_UNSANDBOXED, SANDBOX_LOG } from './config.js';
-import { logSandbox } from './db.js';
 import { nowStr } from './util.js';
+
+// Optional persistence hook for anomaly records. The main server registers the
+// SQLite writer (judge.js), while the standalone judge node runs without a DB.
+let anomalySink = null;
+export function setAnomalySink(fn) { anomalySink = typeof fn === 'function' ? fn : null; }
 
 function which(cmd) {
   try {
@@ -232,7 +236,7 @@ export function run(cmd, options = {}) {
 export function logAnomaly(kind, job = {}, phase = 'run', detail = '', extra = {}) {
   const rec = { kind, phase, detail, sid: job.sid || 0, uid: job.uid || 0, username: job.username || '', lang: job.lang || '', ...extra };
   resultLog.push(rec);
-  logSandbox(rec);
+  if (anomalySink) { try { anomalySink(rec); } catch { /* ignore */ } }
 }
 
 const resultLog = [];

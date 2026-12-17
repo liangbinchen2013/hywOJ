@@ -3,6 +3,9 @@ import { ok, fail, needLogin, needPerm, parseId } from './router.js';
 import { submit as doSubmit, submissionView, rejudge, deleteSubmission, runOnInput, judgeQueueStatus, sandboxStatus, pauseJudge, stopAllJudges, cancelJudge } from '../core/judge.js';
 import { hasPerm, canManage, isSuperUser } from '../auth.js';
 import { RUN_MIN_GAP } from '../config.js';
+import {
+  listJudgeNodes, addJudgeNode, updateJudgeNode, deleteJudgeNode, probeJudgeNodes,
+} from '../core/judgeNodes.js';
 
 const lastRun = new Map();
 
@@ -72,6 +75,30 @@ export function registerJudgeRoutes(r) {
   r.post('/api/admin/judge/cancel/:sid', ctx => { needPerm(ctx, 'rejudge'); cancelJudge(parseId(ctx, 'sid')); return ok({ ok: true }); });
   r.get('/api/admin/judge/status', ctx => { needPerm(ctx, 'rejudge'); return ok(judgeQueueStatus()); });
   r.get('/api/admin/sandbox', ctx => { needPerm(ctx, 'rejudge'); return ok(sandboxStatus()); });
+
+  // 远程评测节点管理（增删改查 + 健康探测）
+  r.get('/api/admin/judge-nodes', ctx => {
+    needPerm(ctx, 'rejudge');
+    return ok({ nodes: listJudgeNodes(), local: judgeQueueStatus() });
+  });
+  r.post('/api/admin/judge-nodes', ctx => {
+    needPerm(ctx, 'rejudge');
+    return ok({ node: addJudgeNode(ctx.body || {}) }, { status: 201 });
+  });
+  r.put('/api/admin/judge-nodes/:id', ctx => {
+    needPerm(ctx, 'rejudge');
+    return ok({ node: updateJudgeNode(parseId(ctx), ctx.body || {}) });
+  });
+  r.delete('/api/admin/judge-nodes/:id', ctx => {
+    needPerm(ctx, 'rejudge');
+    deleteJudgeNode(parseId(ctx));
+    return ok({ ok: true });
+  });
+  r.post('/api/admin/judge-nodes/probe', async ctx => {
+    needPerm(ctx, 'rejudge');
+    const id = parseInt(ctx.body?.id || 0, 10) || 0;
+    return ok(await probeJudgeNodes(id));
+  });
 
   r.delete('/api/admin/submissions/:sid', ctx => {
     needPerm(ctx, 'submit');

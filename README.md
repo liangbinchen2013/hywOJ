@@ -286,6 +286,82 @@ Cap 人机验证的开关与密钥存于 `settings` 表（`cap_gate_enabled` / `
 
 服务端本身只需 Node.js 22，无 Python 依赖。评测语言工具链另需 `g++`（C++14 提交）、`python3`（Python 3 提交）与 `bubblewrap`（Linux 沙箱），并执行 `toolchain/build_cqq.sh` 生成 `++g` 与 `ojruns`；细节见 [`toolchain/README.md`](toolchain/README.md)。Windows 下沙箱默认拒绝评测，本地开发可设 `HYWOJ_ALLOW_UNSANDBOXED=1`，但不要对外暴露。
 
+### 远程评测节点（可选）
+
+评测可以拆到多台只跑评测的服务器上：主站（管理后台「评测与沙箱 → 远程评测节点」）维护节点列表，提交/重测时先探测节点健康状态，优先派发到健康节点，失败自动换下一台，全部不可用时回退本机评测。评测节点只需要 Node.js 22 与评测工具链，**不需要数据库、前端或 `npm install`**。
+
+评测节点准备（Ubuntu / Debian 示例）：
+
+```sh
+# 1. 系统依赖
+sudo apt update && sudo apt install -y bubblewrap g++ gcc python3
+
+# 2. 只需要 server/ 与 toolchain/（把这两个目录放到节点机同一路径下）
+#    例如从主站仓库拷过去：
+rsync -av --exclude node_modules --exclude data --exclude run \
+  ubuntu@主站IP:/home/ubuntu/hywOJ/server  /home/ubuntu/hywOJ/
+rsync -av ubuntu@主站IP:/home/ubuntu/hywOJ/toolchain /home/ubuntu/hywOJ/
+
+# 3. 首次在节点机上构建评测辅助程序（缺少时）
+cd /home/ubuntu/hywOJ
+gcc -O2 -o toolchain/ojruns toolchain/ojruns.c
+sh toolchain/build_cqq.sh
+
+# 4. 前台试跑（生成一个随机令牌）
+HYWOJ_JUDGE_TOKEN='替换为至少8位的随机令牌' \
+HYWOJ_JUDGE_PORT=8100 \
+HYWOJ_JUDGE_NAME=node1 \
+/home/ubuntu/hywOJ/.node/bin/node server/src/judge-node.js
+```
+
+另开终端验证（应返回 `"service":"hywoj-judge","ready":true`）：
+
+```sh
+curl -H 'x-judge-token: 替换为同一令牌' http://127.0.0.1:8100/api/judge/health
+```
+
+systemd 服务（`/etc/systemd/system/hywoj-judge.service`）：
+
+```ini
+[Unit]
+Description=hywOJ Remote Judge Node
+After=network.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/hywOJ
+Environment=HYWOJ_JUDGE_HOST=0.0.0.0
+Environment=HYWOJ_JUDGE_PORT=8100
+Environment=HYWOJ_JUDGE_TOKEN=替换为同一令牌
+Environment=HYWOJ_JUDGE_NAME=node1
+Environment=HYWOJ_JUDGE_JOBS=1
+ExecStart=/home/ubuntu/hywOJ/.node/bin/node server/src/judge-node.js
+Restart=always
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload && sudo systemctl enable --now hywoj-judge.service
+```
+
+注意：**不要**给该服务加 `LimitCPU=` / `LimitAS=` / `LimitNPROC=`（会让评测子进程被错误限制）。安全组/防火墙只需放行主站访问节点的 `8100` 端口，建议只允许主站 IP（例如 `sudo ufw allow from 主站IP to any port 8100 proto tcp`）；令牌在请求头 `x-judge-token` 中校验，不要把端口暴露给公网任意来源。
+
+评测节点环境变量：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `HYWOJ_JUDGE_TOKEN` | 必填 | 节点访问令牌，至少 8 位，与管理面板填写的令牌一致 |
+| `HYWOJ_JUDGE_PORT` | `8100` | 节点监听端口 |
+| `HYWOJ_JUDGE_HOST` | `0.0.0.0` | 节点监听地址 |
+| `HYWOJ_JUDGE_NAME` | 主机名 | 节点名称（显示在健康检查与日志里） |
+| `HYWOJ_JUDGE_JOBS` | CPU 核数 | 节点同时评测的提交数（每个提交内部再按 CPU 均分测试点并发） |
+| `HYWOJ_JUDGE_MAX_BODY_MB` | `512` | 单个评测请求体上限（含测试点数据，超限返回 413） |
+
+在主站 `https://<站点>/admin?tab=sandbox` →「远程评测节点」填写节点地址（如 `http://节点IP:8100`）和令牌即可添加，点「检测」可立即测试连通性与沙箱状态。测试点数据随任务经 HTTPS/HTTP 传给节点（超过 64KB 自动 gzip）；增加节点只需在管理面板添加，不需要重启主站。
+
 ---
 
 ## 7. 数据与兼容性

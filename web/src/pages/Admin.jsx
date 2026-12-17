@@ -59,6 +59,9 @@ export default function Admin() {
   const [ownerTarget, setOwnerTarget] = useState('');
   const [pq, setPq] = useState({ q: '', page: 1, size: 20, domain: '', difficulty: '' });
   const [sandbox, setSandbox] = useState(null);
+  const [judgeNodes, setJudgeNodes] = useState([]);
+  const [judgeLocal, setJudgeLocal] = useState(null);
+  const [nodeForm, setNodeForm] = useState({ id: 0, name: '', url: '', token: '', priority: 0, max_concurrent: 0, enabled: true });
   const [capInfo, setCapInfo] = useState(null);
   const [capForm, setCapForm] = useState({ endpoint: '', site_key: '', secret: '' });
   const [capCheck, setCapCheck] = useState(null);
@@ -102,7 +105,12 @@ export default function Admin() {
       if (t === 'submissions') { setSubs(await get(`/submissions?page=${sq.page}&vp=all`)); setJob(null); }
       if (t === 'discuss') setDiscuss(await get(`/discussions?page=${dq.page}`));
       if (t === 'audits') setAudits((await get('/admin/audits')).articles || []);
-      if (t === 'sandbox') setSandbox(await get('/admin/sandbox'));
+      if (t === 'sandbox') {
+        setSandbox(await get('/admin/sandbox'));
+        const jn = await get('/admin/judge-nodes');
+        setJudgeNodes(jn.nodes || []);
+        setJudgeLocal(jn.local || null);
+      }
       if (t === 'cap') {
         const c = await get('/admin/cap');
         setCapInfo(c);
@@ -166,6 +174,44 @@ export default function Admin() {
     if (next.domain) p.set('domain', next.domain);
     if (next.difficulty) p.set('difficulty', next.difficulty);
     try { setProbs(await get(`/problems?${p}`)); } catch (e) { toast(e.message, 'error'); }
+  }
+
+  function resetNodeForm() {
+    setNodeForm({ id: 0, name: '', url: '', token: '', priority: 0, max_concurrent: 0, enabled: true });
+  }
+
+  async function saveJudgeNode() {
+    try {
+      const payload = {
+        name: nodeForm.name,
+        url: nodeForm.url,
+        token: nodeForm.token,
+        priority: Number(nodeForm.priority) || 0,
+        max_concurrent: Number(nodeForm.max_concurrent) || 0,
+        enabled: !!nodeForm.enabled,
+      };
+      if (nodeForm.id) await put(`/admin/judge-nodes/${nodeForm.id}`, payload);
+      else await post('/admin/judge-nodes', payload);
+      toast(nodeForm.id ? '节点已保存' : '节点已添加', 'success');
+      resetNodeForm();
+      loadTab('sandbox');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function probeJudgeNode(id) {
+    try {
+      const r = await post('/admin/judge-nodes/probe', id ? { id } : {});
+      setJudgeNodes(r.nodes || []);
+      const failed = (r.results || []).filter(x => !x.ok);
+      if (failed.length) toast(`检测完成：${failed.length} 个节点异常（${failed[0].name || failed[0].url}：${failed[0].error || '未知错误'}）`, 'error');
+      else toast(r.results?.length ? '节点检测正常' : '还没有配置远程节点', 'success');
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  function nodeStatus(n) {
+    if (!n.last_check_at) return { text: '未检测', cls: 'grey' };
+    if (n.last_error) return { text: '异常', cls: 'red' };
+    return { text: '健康', cls: 'green' };
   }
 
   function pollJob(kind, id) {
@@ -636,6 +682,73 @@ export default function Admin() {
             </div>
             {sandbox.checks && <div className="rulebox" style={{ marginTop: 10 }}>{sandbox.checks.map(c => `${c.name}: ${c.ok ? 'OK' : '×'}`).join(' · ')}</div>}
           </>}
+        </Card>
+        <Card title="远程评测节点" extra={<div className="row wrap" style={{ gap: 6 }}>
+          <button className="btn sm" onClick={() => probeJudgeNode(0)}>检测全部</button>
+          <button className="btn sm" onClick={() => loadTab('sandbox')}>刷新</button>
+        </div>}>
+          <p className="meta" style={{ marginTop: 0 }}>
+            添加评测节点后，提交与重测会先探测节点健康状态，优先派发到健康的节点；探测或发送失败会自动换下一台，全部异常时回退本机评测。未添加或未启用任何节点时只使用本机评测。
+          </p>
+          {judgeLocal?.remote && <div className="meta" style={{ marginBottom: 10 }}>
+            已配置 {judgeLocal.remote.configured} 个 · 启用 {judgeLocal.remote.enabled} 个 · 远程并发额度 {judgeLocal.remote.capacity} · 正在远程评测 {judgeLocal.remote.active}
+            {judgeLocal.remote.last_error ? ` · 最近异常：${judgeLocal.remote.last_error}` : ''}
+          </div>}
+          <div className="table-wrap"><table className="tbl">
+            <thead><tr><th>名称</th><th>地址</th><th>状态</th><th>并发 / 权重</th><th>最近检测</th><th>操作</th></tr></thead>
+            <tbody>
+              {judgeNodes.map(n => {
+                const st = nodeStatus(n);
+                return <tr key={n.id}>
+                  <td>{n.name || '—'}{!n.enabled && <span className="tag grey" style={{ marginLeft: 6 }}>停用</span>}{!n.token_set && <span className="tag orange" style={{ marginLeft: 6 }}>无令牌</span>}</td>
+                  <td className="meta" style={{ wordBreak: 'break-all' }}>{n.url}</td>
+                  <td>
+                    <span className={`tag ${st.cls}`}>{st.text}</span>
+                    {n.last_latency_ms ? <span className="meta" style={{ marginLeft: 6 }}>{n.last_latency_ms}ms</span> : null}
+                    {n.last_error && <div className="meta" style={{ marginTop: 4 }}>{n.last_error}</div>}
+                  </td>
+                  <td>
+                    并发 {n.max_concurrent || '自动'}{n.last_info ? ` · 节点上报 ${n.last_info.workers || '?'} 并发 / 运行 ${n.last_info.running || 0} / 排队 ${n.last_info.queued || 0}` : ''}
+                    <div className="meta">权重 {n.priority}{n.active ? ` · 本机派发中 ${n.active}` : ''}</div>
+                  </td>
+                  <td className="meta">{n.last_check_at || '—'}{n.last_ok_at ? <div>最近正常 {n.last_ok_at}</div> : null}</td>
+                  <td>
+                    <div className="row wrap" style={{ gap: 4 }}>
+                      <button className="btn sm" onClick={() => probeJudgeNode(n.id)}>检测</button>
+                      <button className="btn sm" onClick={() => setNodeForm({ id: n.id, name: n.name || '', url: n.url, token: '', priority: n.priority || 0, max_concurrent: n.max_concurrent || 0, enabled: !!n.enabled })}>编辑</button>
+                      <button className="btn sm" onClick={() => call(() => put(`/admin/judge-nodes/${n.id}`, { enabled: !n.enabled }), n.enabled ? '已停用节点' : '已启用节点')}>{n.enabled ? '停用' : '启用'}</button>
+                      <button className="btn sm danger" onClick={async () => {
+                        if (!(await appConfirm(`删除评测节点「${n.name || n.url}」？正在评测中的任务会继续等待或回退本机。`))) return;
+                        call(() => del(`/admin/judge-nodes/${n.id}`), '节点已删除');
+                      }}>删除</button>
+                    </div>
+                  </td>
+                </tr>;
+              })}
+              {!judgeNodes.length && <tr><td colSpan={6} className="meta">暂无远程评测节点，当前仅使用本机评测。</td></tr>}
+            </tbody>
+          </table></div>
+          <div className="divider" />
+          <div className="meta" style={{ marginBottom: 6 }}>{nodeForm.id ? `正在编辑节点 #${nodeForm.id}（令牌留空表示不修改）` : '添加评测节点'}</div>
+          <div className="form-row" style={{ alignItems: 'flex-end' }}>
+            <label className="field" style={{ flex: 1, margin: 0 }}><span>名称</span>
+              <input className="input" value={nodeForm.name} placeholder="例如 南京节点" onChange={e => setNodeForm(f => ({ ...f, name: e.target.value }))} /></label>
+            <label className="field" style={{ flex: 2, margin: 0 }}><span>地址</span>
+              <input className="input" value={nodeForm.url} placeholder="http://1.2.3.4:8100" onChange={e => setNodeForm(f => ({ ...f, url: e.target.value }))} /></label>
+            <label className="field" style={{ flex: 1.4, margin: 0 }}><span>令牌（与节点 HYWOJ_JUDGE_TOKEN 一致）</span>
+              <input className="input" type="password" autoComplete="new-password" value={nodeForm.token} placeholder={nodeForm.id ? '留空则不修改' : '至少 8 位随机字符串'}
+                onChange={e => setNodeForm(f => ({ ...f, token: e.target.value }))} /></label>
+          </div>
+          <div className="form-row" style={{ alignItems: 'flex-end', marginTop: 10 }}>
+            <label className="field" style={{ flex: 0.8, margin: 0 }}><span>权重（大的优先）</span>
+              <input className="input" type="number" value={nodeForm.priority} onChange={e => setNodeForm(f => ({ ...f, priority: e.target.value }))} /></label>
+            <label className="field" style={{ flex: 1, margin: 0 }}><span>最大并发（0 = 节点自报）</span>
+              <input className="input" type="number" min="0" value={nodeForm.max_concurrent} onChange={e => setNodeForm(f => ({ ...f, max_concurrent: e.target.value }))} /></label>
+            <label className="row" style={{ gap: 6, margin: '0 12px 8px' }}>
+              <input type="checkbox" checked={!!nodeForm.enabled} onChange={e => setNodeForm(f => ({ ...f, enabled: e.target.checked }))} /><span>启用</span></label>
+            <button className="btn primary" onClick={saveJudgeNode}>{nodeForm.id ? '保存节点' : '添加节点'}</button>
+            {nodeForm.id ? <button className="btn ghost" onClick={resetNodeForm}>取消编辑</button> : null}
+          </div>
         </Card>
         <Card title="沙箱异常记录">
           {sandbox?.anomalies?.length ? <div className="table-wrap"><table className="tbl">

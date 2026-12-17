@@ -67,6 +67,21 @@ CREATE TABLE IF NOT EXISTS punishments (
 );
 CREATE TABLE IF NOT EXISTS uid_reserved (uid INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS judge_nodes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT DEFAULT '',
+  url TEXT NOT NULL,
+  token TEXT DEFAULT '',
+  enabled INTEGER DEFAULT 1,
+  priority INTEGER DEFAULT 0,
+  max_concurrent INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT (datetime('now','localtime')),
+  last_check_at TEXT DEFAULT '',
+  last_ok_at TEXT DEFAULT '',
+  last_latency_ms INTEGER DEFAULT 0,
+  last_error TEXT DEFAULT '',
+  last_info TEXT DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS sensitive_words (
   word TEXT PRIMARY KEY,
   created_at TEXT DEFAULT (datetime('now','localtime'))
