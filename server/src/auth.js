@@ -182,9 +182,61 @@ export function cookieHeader(token, clear = false, secure = false) {
   return `oj_token=${token}; Max-Age=${SESSION_COOKIE_MAX_AGE}; Path=/; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
 }
 
+function normalizeIp(ip) {
+  let s = String(ip || '').trim();
+  if (!s) return '';
+  if (s.startsWith('::ffff:')) s = s.slice(7);
+  return s;
+}
+
+function ipv4ToInt(ip) {
+  const parts = String(ip).split('.').map(n => Number(n));
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return (((parts[0] * 256 + parts[1]) * 256 + parts[2]) * 256 + parts[3]) >>> 0;
+}
+
+// HYWOJ_TRUST_PROXY：逗号分隔的可信反向代理 IP / IPv4 CIDR（默认空 = 不信任 XFF）。
+function trustedProxyRules() {
+  return String(process.env.HYWOJ_TRUST_PROXY || '').trim().split(',').map(s => s.trim()).filter(Boolean);
+}
+
+export function isTrustedProxy(ip) {
+  const s = normalizeIp(ip);
+  if (!s) return false;
+  for (const rule of trustedProxyRules()) {
+    if (rule === s) return true;
+    const m = /^([^/]+)\/(\d{1,2})$/.exec(rule);
+    if (!m) continue;
+    const bits = Number(m[2]);
+    if (bits < 0 || bits > 32) continue;
+    const target = ipv4ToInt(s);
+    const base = ipv4ToInt(m[1]);
+    if (target === null || base === null) continue;
+    const mask = bits === 0 ? 0 : ((~0 << (32 - bits)) >>> 0);
+    if ((target & mask) === (base & mask)) return true;
+  }
+  return false;
+}
+
 export function clientIp(req) {
-  const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return xf || String(req.headers['x-real-ip'] || '').trim() || req.socket.remoteAddress || '';
+  const headers = req?.headers || {};
+  const socketIp = normalizeIp(req?.socket?.remoteAddress || '');
+  if (!socketIp) return '';
+  // 只有直接对端属于配置的可信代理时才解析 XFF；否则客户端可任意伪造。
+  if (!isTrustedProxy(socketIp)) return socketIp;
+  const xff = String(headers['x-forwarded-for'] || '');
+  const chain = xff.split(',').map(normalizeIp).filter(Boolean);
+  if (chain.length) {
+    // 自右向左跳过可信代理，取第一个不可信地址作为真实客户端。
+    let addr = socketIp;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      if (!isTrustedProxy(addr)) break;
+      addr = chain[i];
+    }
+    if (addr) return addr;
+  }
+  const real = normalizeIp(headers['x-real-ip'] || '');
+  return real || socketIp;
 }
 
 export function ipBanned(ip) {

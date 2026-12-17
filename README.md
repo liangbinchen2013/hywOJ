@@ -266,6 +266,7 @@ HYWOJ_NPM_REGISTRY=https://registry.npmmirror.com bash install.sh
 | --- | --- | --- |
 | `HYWOJ_HOST` | `0.0.0.0` | 监听地址（放在 nginx 后面时设为 `127.0.0.1`） |
 | `HYWOJ_PORT` | `8000` | 监听端口 |
+| `HYWOJ_TRUST_PROXY` | 空 | 可信反向代理 IP / IPv4 CIDR（逗号分隔）；默认不信任 `X-Forwarded-For` / `X-Real-IP` |
 | `HYWOJ_PUBLIC` | `0` | 公共模式 |
 | `HYWOJ_ALLOW_UNSANDBOXED` | `0` | 无沙箱评测（仅本地开发，勿用于公网） |
 | `HYWOJ_JUDGE_WORKERS` | CPU 核数一半 | 评测并发数 |
