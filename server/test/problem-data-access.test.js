@@ -5,7 +5,7 @@ import path from 'node:path';
 import { initDb, db } from '../src/db.js';
 import { Router } from '../src/routes/router.js';
 import { registerProblemRoutes } from '../src/routes/problems.js';
-import { createProblem, deleteProblem, addCase, problemDir } from '../src/core/problems.js';
+import { createProblem, deleteProblem, addCase, addAttachment, problemDir } from '../src/core/problems.js';
 import { PERM_BITS } from '../src/permissions.js';
 
 // V01 回归测试：GET /api/problems/:pid/data/:seq/:ext 以前只检查题目存在与
@@ -144,4 +144,17 @@ test('私有题的附件列表与下载同样需要可见性校验', () => {
   denied(`/api/problems/${pid}/files`, null);
   denied(`/api/problems/${pid}/files`, victim);
   assert.deepEqual(call(`/api/problems/${pid}/files`, owner).json.files, []);
+});
+
+
+test('私有题附件下载同样需要可见性校验', () => {
+  const owner = makeUser('owner4');
+  const victim = makeUser('victim4');
+  const pid = makeProblem(owner);
+  const fid = addAttachment(pid, { originalname: 'secret.txt', data: Buffer.from('TOP_SECRET_ATTACH') }, owner.uid, '');
+  denied(`/api/problems/${pid}/files/${fid}/download`, null);
+  denied(`/api/problems/${pid}/files/${fid}/download`, victim);
+  const res = call(`/api/problems/${pid}/files/${fid}/download`, owner);
+  assert.equal(res.file.filename, 'secret.txt');
+  assert.equal(fs.readFileSync(res.file.path, 'utf8'), 'TOP_SECRET_ATTACH');
 });
