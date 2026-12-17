@@ -63,6 +63,8 @@ export function registerTeamRoutes(r) {
   });
 
   r.get('/api/teams/:id/members', ctx => {
+    // 成员列表属于个人信息，登录后才返回（团队是否存在也不对匿名访客透露）。
+    needLogin(ctx);
     const team = teamById(parseId(ctx, 'id'));
     if (!team) fail('团队不存在', 404);
     return ok({ members: teamMembers(team.id), roles: TEAM_ROLES, role_labels: TEAM_ROLE_LABELS });
