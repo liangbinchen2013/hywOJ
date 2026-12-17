@@ -51,10 +51,24 @@ export function teamCanManage(team, user) {
   return teamRole(team.id, user.uid) === 'admin';
 }
 
+// 团队成员列表只允许返回展示需要的字段。
+// 严禁 SELECT u.*：那会把 users 表整行（password_hash、salt、last_ip、last_ua、
+// perm_mask、封禁原因等敏感列）一起返回给前端，等同于公开密码哈希。
+const TEAM_MEMBER_COLUMNS = 'm.uid AS uid,u.username AS username,u.nickname AS nickname,u.avatar AS avatar';
+
 export function teamMembers(teamId) {
-  return db.prepare(`SELECT u.*,m.role AS team_role,m.joined_at AS joined_at
+  const rows = db.prepare(`SELECT ${TEAM_MEMBER_COLUMNS},m.role AS team_role,m.joined_at AS joined_at
     FROM team_members m LEFT JOIN users u ON u.uid=m.uid WHERE m.team_id=?
     ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.id`).all(intOr(teamId));
+  // 白名单序列化：即使以后 users 表新增字段，也不会再被带出去。
+  return rows.map(r => ({
+    uid: r.uid,
+    username: r.username || '',
+    nickname: r.nickname || r.username || '',
+    avatar: r.avatar || '',
+    team_role: r.team_role || 'member',
+    joined_at: r.joined_at || '',
+  }));
 }
 
 export function teamCounts(teamId) {
