@@ -52,23 +52,16 @@ export function statusText(s) {
   return ({ AC: '通过', WA: '答案错误', TLE: '时间超限', MLE: '内存超限', OLE: '输出超限', CE: '编译错误', RE: '运行错误', PENDING: '等待评测', JUDGING: '评测中', CANCELLED: '已中止' })[s] || s;
 }
 
-export function readSubmissionCode(row) {
-  if (!row) return '';
-  const ext = LANGS[row.language]?.ext || 'txt';
-  const dirs = fs.existsSync(USERS_DIR) ? fs.readdirSync(USERS_DIR).filter(d => d.startsWith(`${row.uid}_`)) : [];
-  for (const d of dirs) {
-    const p = path.join(USERS_DIR, d, String(row.id), `code.${ext}`);
-    if (fs.existsSync(p)) return fs.readFileSync(p, 'utf8');
-  }
-  return '';
-}
-
 export function submissionView(row, { withCode = false } = {}) {
   if (!row) return null;
   const out = { ...row, status_text: statusText(row.status) };
   if (withCode) {
-    const code = readSubmissionCode(row);
-    if (code) out.code = code;
+    const ext = LANGS[row.language]?.ext || 'txt';
+    const dirs = fs.existsSync(USERS_DIR) ? fs.readdirSync(USERS_DIR).filter(d => d.startsWith(`${row.uid}_`)) : [];
+    for (const d of dirs) {
+      const p = path.join(USERS_DIR, d, String(row.id), `code.${ext}`);
+      if (fs.existsSync(p)) { out.code = fs.readFileSync(p, 'utf8'); break; }
+    }
   }
   try { out.detail_obj = JSON.parse(row.detail || '{}'); } catch { out.detail_obj = {}; }
   return out;

@@ -190,15 +190,6 @@ export async function setContestCheat(cid, uid, actor) {
   return [true, `已把 ${u.username} 的本场总分改为 -1，并自动棕名（原因：${reason}）`];
 }
 
-// Hack 目标锁定：管理员开放 Hack 阶段（或比赛结束后）自动把本赛 AC 提交视为已锁定。
-export function autoLockHackTargets(ct) {
-  if (!ct || !Number(ct.hack_enabled)) return;
-  if (Number(ct.hack_open) || contestPhase(ct) === 'ended') {
-    db.prepare(`UPDATE submissions SET locked=1
-      WHERE contest_id=? AND status='AC' AND COALESCE(locked,0)=0 AND COALESCE(vp,0)=0`).run(intOr(ct.id));
-  }
-}
-
 export function contestPids(ct) { return String(ct.problem_ids || '').split(',').map(s => s.trim()).filter(Boolean); }
 // 赛题列表：按比赛里的题号顺序返回可见题目（题目名称/难度/标签），
 // 前端题目列表与重测/编辑下拉都按题名展示，不再直接显示题目编号。
