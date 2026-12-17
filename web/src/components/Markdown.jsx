@@ -270,7 +270,8 @@ export function Markdown({ text = '', className = '', mentions = false, quickLin
       out = out.replace(/@?<a href="\/user\/(\d+)">([^<]*)<\/a>/g, (full, uid, label) => {
         const hit = [...users.values()].find(u => String(u.uid) === uid);
         const cls = hit ? levelClass(hit) : 'uc-gray';
-        const tag = hit?.tag ? `<span class="uc-tag">${escapeHtml(hit.tag)}</span>` : '';
+        const tone = hit?.name_class || 'gray';
+        const tag = hit?.tag ? `<span class="uc-tag tone-${tone}">${escapeHtml(hit.tag)}</span>` : '';
         return `<a class="mention ${cls}" href="/user/${uid}">@${label}${tag}</a>`;
       });
     }

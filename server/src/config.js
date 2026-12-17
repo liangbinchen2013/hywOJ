@@ -16,6 +16,7 @@ export const WEB_DIST = path.join(BASE, 'web', 'dist');
 export const STATIC_DIR = path.join(BASE, 'static');
 export const SANDBOX_LOG = path.join(DATA, 'sandbox_anomalies.log');
 
+export const HOST = process.env.HYWOJ_HOST || '0.0.0.0';
 export const PORT = parseInt(process.env.HYWOJ_PORT || '8000', 10);
 export const MB = 1024 * 1024;
 export const GB = 1024 * MB;

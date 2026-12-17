@@ -6,7 +6,7 @@ import { USERS_DIR } from '../config.js';
 import { nowStr, intOr, ValueError, verifyPassword } from '../util.js';
 import { userRow, hasPerm, manageGuard, notify, permMask, isSuperUser, canManage, setPermMask, isPrivateIp } from '../auth.js';
 import { PERM_BITS, ALL_PERM_MASK } from '../permissions.js';
-import { validateUsername, validatePassword, banUser, muteUser } from './users.js';
+import { validateUsername, validatePassword, banUser, muteUser, normalizeUserTag } from './users.js';
 import { createTicket } from './content.js';
 import { assertNoSensitive } from './sensitive.js';
 
@@ -369,6 +369,25 @@ export function approvePermTicket(tid, actor) {
   const msg = done.join('；') + '。' + (fails.length ? ' 未执行：' + fails.join('；') : '');
   db.prepare('INSERT INTO ticket_replies(ticket_id,uid,username,is_admin,content,created_at) VALUES(?,?,?,1,?,?)').run(tid, actor.uid, actor.username, msg, nowStr());
   db.prepare("UPDATE tickets SET status=?,updated_at=? WHERE id=?").run(fails.length ? 'processing' : 'done', nowStr(), tid);
+  return [true, msg];
+}
+
+export function approveTagTicket(tid, actor) {
+  const t = db.prepare('SELECT * FROM tickets WHERE id=?').get(intOr(tid));
+  if (!t || t.kind !== 'tag') return [false, '工单不存在或不是标签申请工单'];
+  if (Number(actor.uid) === Number(t.uid)) return [false, '不能审批自己提交的标签申请工单'];
+  if (!['open', 'processing'].includes(t.status)) return [false, '该工单已经处理完毕'];
+  if (!(isSuperUser(actor) || hasPerm(actor, 'ticket') || hasPerm(actor, 'grant'))) return [false, '没有权限审批标签申请'];
+  let tag = '';
+  try { tag = normalizeUserTag(t.tag_item || ''); } catch { /* invalid stored tag */ }
+  if (!tag) return [false, '工单未填写有效的标签'];
+  const target = userRow(t.uid);
+  if (!target) return [false, '申请人不存在'];
+  db.prepare('UPDATE users SET tag=? WHERE uid=?').run(tag, t.uid);
+  const msg = `已通过标签申请，专属标签「${tag}」已生效。`;
+  db.prepare('INSERT INTO ticket_replies(ticket_id,uid,username,is_admin,content,created_at) VALUES(?,?,?,1,?,?)').run(tid, actor.uid, actor.username, msg, nowStr());
+  db.prepare("UPDATE tickets SET status='done',updated_at=? WHERE id=?").run(nowStr(), tid);
+  notify(t.uid, 'system', '标签申请已通过', `你的专属标签「${tag}」已生效`, `/ticket/${tid}`, actor.uid, actor.username);
   return [true, msg];
 }
 

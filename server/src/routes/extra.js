@@ -12,7 +12,7 @@ import { publicUser } from '../core/users.js';
 import {
   renameSelf, adminRenameUser, deactivate, punishments, usersWithIp, uidBulk,
   calcGuzhi, ensureGuzhi, guzhiRank, ratingHistory, userPracticeStats, contestSolutionBlock,
-  resetVp, approvePermTicket, approvePublishTicket,
+  resetVp, approvePermTicket, approvePublishTicket, approveTagTicket,
   updateProblemList, deleteProblemList, addListItem, removeListItem, reorderListItems,
 } from '../core/extra.js';
 import {
@@ -135,6 +135,12 @@ export function registerExtraRoutes(r) {
   r.post('/api/tickets/:id/approve-perm', ctx => {
     needPerm(ctx, 'ticket');
     const [okay, msg] = approvePermTicket(parseId(ctx, 'id'), ctx.user);
+    if (!okay) fail(msg, 400);
+    return ok({ message: msg });
+  });
+  r.post('/api/tickets/:id/approve-tag', ctx => {
+    needPerm(ctx, 'ticket');
+    const [okay, msg] = approveTagTicket(parseId(ctx, 'id'), ctx.user);
     if (!okay) fail(msg, 400);
     return ok({ message: msg });
   });

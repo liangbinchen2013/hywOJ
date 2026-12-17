@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { db, initDb } from './db.js';
-import { PORT, WEB_DIST, MAX_SMALL_BODY, MAX_CHUNK_BODY, MAX_LOGIN_BODY } from './config.js';
+import { HOST, PORT, WEB_DIST, MAX_SMALL_BODY, MAX_CHUNK_BODY, MAX_LOGIN_BODY } from './config.js';
 import { parseCookies, nowStr, esc, ValueError } from './util.js';
 import { currentUser, clientIp, ipBanned, isSenior, hasAnyPerm, userLevel, cookieHeader } from './auth.js';
 import { Router, HttpError, ok, fail } from './routes/router.js';
@@ -303,8 +303,10 @@ const server = http.createServer(async (req, res) => {
       const adminUser = currentUser(req);
       const isAdmin = adminUser && ['admin', 'senior', 'super'].includes(userLevel(adminUser));
       if (!isAdmin && !verifyPass(cookies.oj_cap_pass, req.headers['user-agent'])) {
-        const acceptsHtml = String(req.headers.accept || '').includes('text/html');
-        if ((req.method === 'GET' || req.method === 'HEAD') && acceptsHtml) {
+        // 页面导航一律返回验证页（不依赖 Accept 头，兼容各种内置浏览器/WebView）；
+        // 仅 API 请求返回 JSON 401。
+        const isApi = pathname.startsWith('/api/');
+        if (!isApi && (req.method === 'GET' || req.method === 'HEAD')) {
           const html = gatePageHtml({ host: String(req.headers.host || ''), siteKey: capConfig().site_key });
           return send(res, 200, html, { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }, 'text/html; charset=utf-8', req);
         }
@@ -448,9 +450,9 @@ server.on('upgrade', (req, socket, head) => {
 
 server.requestTimeout = 300000;
 server.headersTimeout = 20000;
-server.listen(PORT, '0.0.0.0', async () => {
+server.listen(PORT, HOST, async () => {
   wsHub.start();
-  console.log(`hywOJ v3 (Node.js) running on http://0.0.0.0:${PORT}`);
+  console.log(`hywOJ v3 (Node.js) running on http://${HOST}:${PORT}`);
   console.log('首次访问 / 注册的第一个账号即超级管理员。');
   // The Node board always loads its snapshot into memory; the admin toggle
   // only gates the HTTP/WS endpoints, so enabling is instant.

@@ -301,7 +301,7 @@ function Topbar({ collapsed, onToggleNav }) {
                     <Avatar src={me.avatar} name={me.username} size={36} />
                     <span className="user-menu-head-info">
                       <span className={`user-menu-name uc-${me.name_class || 'gray'}`}>
-                        {me.username || '我的账号'}<UserTag value={me.tag} />
+                        {me.username || '我的账号'}<UserTag value={me.tag} tone={me.name_class} />
                       </span>
                       <span className="user-menu-uid meta">UID {me.uid}</span>
                     </span>

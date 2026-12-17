@@ -11,7 +11,19 @@ export const TICKET_KINDS = [
   ['solution', '题解'],
   ['consult', '咨询'],
   ['mute', '自请禁言'],
+  ['tag', '申请标签'],
 ];
+
+export const PERMISSION_LABELS = {
+  superadmin: '超级管理员', problem: '题目管理', contest: '比赛管理', discuss: '讨论管理',
+  ticket: '工单&用户管理', solution: '题解审核', rejudge: '重测管理', submit: '提交管理',
+  backup: '备份权限', grant: '分配权限', senior: '高级管理', paint: '绘版管理', docs: '文档管理',
+  mute: '自请禁言',
+};
+
+export function permissionLabel(key) {
+  return PERMISSION_LABELS[key] || key || '';
+}
 
 const KIND_MAP = new Map(TICKET_KINDS);
 

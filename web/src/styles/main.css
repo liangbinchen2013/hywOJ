@@ -32,6 +32,10 @@
   --radius-sm: 8px;
   --shadow: var(--ui-card-shadow, 0 6px 24px rgba(30, 60, 120, .07));
   --shadow-hover: var(--ui-elevated-shadow, 0 12px 32px rgba(30, 60, 120, .13));
+  /* 全站毛玻璃卡片：透明度与模糊强度对齐顶栏，能透出背景等高线 */
+  --glass-bg: color-mix(in srgb, var(--surface) 48%, transparent);
+  --glass-border: color-mix(in srgb, var(--border) 85%, transparent);
+  --glass-blur: blur(2px) saturate(1.04);
 
   /* 评测状态（用户指定：AC绿 WA红 RE紫 CE黄 TLE/MLE/UKE黑） */
   --st-ac: #0e9f6e;
@@ -207,17 +211,17 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 /* 不支持 backdrop-filter 的浏览器退回不透明表面，保证导航文字可读 */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .topbar, .sidebar { background: var(--surface); }
+  .topbar { background: var(--surface); }
 }
 
 /* 侧栏：顶栏之下，220px，折叠后 56px 图标栏 */
 .sidebar {
   position: fixed; top: var(--topbar-h); left: 0; bottom: 0; z-index: 150; width: 220px;
   display: flex; flex-direction: column;
-  background: color-mix(in srgb, var(--surface) 78%, transparent);
-  -webkit-backdrop-filter: blur(6px) saturate(1.08);
-  backdrop-filter: blur(6px) saturate(1.08);
-  border-right: 1px solid var(--border);
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-right: 1px solid var(--glass-border);
   transition: width .2s ease, transform .2s ease;
   overflow-y: auto; overflow-x: hidden; scrollbar-width: thin;
 }
@@ -480,14 +484,11 @@ table.tbl .num { font-variant-numeric: tabular-nums; }
 .hero-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .hero, .hero-quote-card, .hero-checkin {
   position: relative; overflow: hidden; border-radius: 16px; padding: 36px 38px; color: var(--text);
-  background: color-mix(in srgb, var(--surface) 58%, transparent);
-  -webkit-backdrop-filter: blur(16px) saturate(1.15);
-  backdrop-filter: blur(16px) saturate(1.15);
-  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-border);
   min-width: 0;
-}
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .hero, .hero-quote-card, .hero-checkin { background: var(--surface); }
 }
 .hero { display: flex; flex-direction: column; justify-content: center; }
 .hero h1 { margin: 0 0 8px; font-size: 30px; letter-spacing: .5px; color: var(--text); }
@@ -691,6 +692,14 @@ html[data-ui-code-theme='dark'] .md pre code.hljs {
   font-size: inherit; line-height: inherit; font-weight: 600; vertical-align: baseline;
   white-space: nowrap; border: 0; border-radius: 4px;
 }
+/* 标签配色跟随用户当前名字颜色（藏紫后随估值颜色） */
+.uc-tag.tone-gray { background: var(--ui-user-gray-color, #BFBFBF); color: #2b2f36; }
+.uc-tag.tone-blue { background: var(--ui-user-blue-color, #0E90D2); color: #fff; }
+.uc-tag.tone-green { background: var(--ui-user-green-color, #5EB95E); color: #fff; }
+.uc-tag.tone-orange { background: var(--ui-user-orange-color, #E67E22); color: #fff; }
+.uc-tag.tone-red { background: var(--ui-user-red-color, #E74C3C); color: #fff; }
+.uc-tag.tone-brown { background: var(--ui-user-cheater-color, #996600); color: #fff; }
+.uc-tag.tone-purple { background: var(--ui-user-purple-color, #8E44AD); color: #fff; }
 .md a.mention .uc-tag { color: #fff; font-weight: 600; }
 .md a.mention { color: var(--link); }
 .md a.mention.uc-gray { color: var(--ui-user-gray-color, #BFBFBF); }
@@ -938,10 +947,9 @@ pre { tab-size: 4; -moz-tab-size: 4; }
   .hero-grid { grid-template-columns: 1fr; }
   .sidebar {
     width: 240px !important; transform: translateX(-100%);
-    /* 移动端抽屉会盖在页面内容之上，提高不透明度避免文字对比度下降 */
-    background: color-mix(in srgb, var(--surface) 90%, transparent);
-    -webkit-backdrop-filter: blur(10px) saturate(1.08);
-    backdrop-filter: blur(10px) saturate(1.08);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
     box-shadow: 4px 0 18px rgba(15, 23, 42, .14);
   }
   .app-shell.nav-open .sidebar { transform: translateX(0); }
@@ -1166,3 +1174,64 @@ html[data-radius="sharp"] :is(.avatar, .avatar img, .pv, .notif-dot) { border-ra
 .gz-bar { height: 10px; background: var(--surface-3); border-radius: 5px; overflow: hidden; }
 .gz-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--primary), var(--success)); border-radius: 5px; }
 .gz-legend { font-size: 12px; color: var(--text-3); font-weight: 400; }
+
+/* ---------- 全站毛玻璃卡片（与首页顶部三卡一致） ---------- */
+.card,
+.tabs,
+.modal,
+.user-menu,
+.poll-row,
+.poll-opt,
+.rulebox,
+.home-contest,
+.home-post,
+.sample,
+.team-card,
+.ticket-children,
+.paint-api-item,
+.dropzone,
+.color-group,
+.tag-item,
+.tag-group,
+.help-entry,
+.notif,
+.msg-bubble,
+.swal2-toast.site-toast,
+.swal2-popup.site-dialog {
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-color: var(--glass-border);
+}
+/* 嵌套在外层卡片/弹窗里的卡片不再叠加第二层底色，统一保持外层 58% 透明度，
+   否则两层 58% 叠加会变成约 82% 不透明，背景等高线就透不出来了。 */
+.card .card,
+.card .tabs,
+.card .home-contest,
+.card .home-post,
+.card .poll-row,
+.card .poll-opt,
+.card .sample,
+.card .team-card,
+.card .ticket-children,
+.card .paint-api-item,
+.card .dropzone,
+.card .color-group,
+.card .tag-item,
+.card .tag-group,
+.card .help-entry,
+.card .notif:not(.unread),
+.card .msg-bubble:not(.mine),
+.modal .theme-preset-card {
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.notif:hover {
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  border-color: color-mix(in srgb, var(--primary) 40%, var(--glass-border));
+}
+.notif.unread {
+  background: color-mix(in srgb, var(--primary) 10%, var(--glass-bg));
+  border-color: color-mix(in srgb, var(--primary) 34%, var(--glass-border));
+}

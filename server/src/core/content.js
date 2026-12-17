@@ -4,6 +4,8 @@ import { hasPerm, canManage, notify, userRow, manageGuard, userLevel, isSuperUse
 import { getPoll, createPoll } from './polls.js';
 import { assertNoSensitive } from './sensitive.js';
 import { contestHiddenProblemIds } from './contestHide.js';
+import { normalizeUserTag } from './users.js';
+import { PERM_BITS } from '../permissions.js';
 
 const MENTION_RE = /@([A-Za-z0-9_\-\u4e00-\u9fa5]{2,24})/g;
 
@@ -289,20 +291,42 @@ export function updateTicketByAuthor(user, id, data) {
 
 export function createTicket(user, data) {
   const kinds = ['permission', 'perm', 'problem', 'problem_improve', 'contest', 'article', 'publish',
-    'article_audit', 'deactivate', 'mute', 'other', 'mothers'];
+    'article_audit', 'deactivate', 'mute', 'tag', 'other', 'mothers'];
   const kind = kinds.includes(data.kind) ? (data.kind === 'perm' ? 'permission' : data.kind === 'article_audit' ? 'article' : data.kind) : 'other';
   const title = String(data.title || '').trim().slice(0, 200);
   const content = String(data.content || '').trim().slice(0, 100000);
   if (!title || !content) throw new ValueError('标题和内容不能为空');
+  let permItems = '';
+  let tagItem = '';
   if (kind === 'permission') {
     const day = nowStr().slice(0, 10);
     const n = db.prepare("SELECT COUNT(*) n FROM tickets WHERE uid=? AND kind='permission' AND created_at LIKE ?").get(user.uid, `${day}%`).n;
     if (n >= 1) throw new ValueError('权限变更工单每用户每天只能提交 1 个');
+    const raw = Array.isArray(data.perm_items) ? data.perm_items : [];
+    const seen = new Set();
+    const items = [];
+    for (const it of raw) {
+      if (!it || typeof it !== 'object') continue;
+      const target = String(it.target || '');
+      const action = String(it.action || 'grant');
+      if (!(target in PERM_BITS) || target === 'superadmin' || !['grant', 'revoke'].includes(action) || seen.has(target)) continue;
+      seen.add(target);
+      items.push({ target, action });
+      if (items.length >= 30) break;
+    }
+    if (!items.length) throw new ValueError('请至少选择一项要申请或解除的权限');
+    permItems = JSON.stringify(items);
   }
-  const info = db.prepare('INSERT INTO tickets(uid,username,kind,problem_id,contest_id,title,content,status,created_at,updated_at,perm_items,improve_item,article_id,mute_days,parent_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+  if (kind === 'tag') {
+    tagItem = normalizeUserTag(data.tag_item ?? data.tag ?? '');
+    if (!tagItem) throw new ValueError('请填写要申请的标签');
+    const pending = db.prepare("SELECT 1 FROM tickets WHERE uid=? AND kind='tag' AND status IN ('open','processing') LIMIT 1").get(user.uid);
+    if (pending) throw new ValueError('你已有待处理的标签申请工单，请处理完成后再提交');
+  }
+  const info = db.prepare('INSERT INTO tickets(uid,username,kind,problem_id,contest_id,title,content,status,created_at,updated_at,perm_items,improve_item,tag_item,article_id,mute_days,parent_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
     .run(user.uid, user.username, kind, kind === 'contest' ? 0 : intOr(data.problem_id),
       kind === 'contest' ? intOr(data.contest_id || data.problem_id) : intOr(data.contest_id), title, content, 'open', nowStr(), nowStr(),
-      data.perm_items ? JSON.stringify(data.perm_items) : '', String(data.improve_item || '').slice(0, 100), intOr(data.article_id), intOr(data.mute_days), intOr(data.parent_id));
+      permItems, String(data.improve_item || '').slice(0, 100), tagItem, intOr(data.article_id), intOr(data.mute_days), intOr(data.parent_id));
   notify(1, 'ticket', '新工单', title, `/ticket/${info.lastInsertRowid}`, user.uid, user.username);
   notifyMentions(content, 'ticket', `工单提及：${title}`, `/ticket/${info.lastInsertRowid}`, user);
   return Number(info.lastInsertRowid);

@@ -49,8 +49,9 @@ export function registerCoreRoutes(r) {
   });
 
   r.post('/api/auth/login', ctx => {
-    if (ipBanned(ctx.ip)) fail('当前 IP 已被封禁，只能浏览首页', 403);
     const u = doLogin(ctx.body.username, ctx.body.password, ctx.ip, ctx.ua);
+    // IP 封禁用于挡住普通账号；管理员/高级管理/超管仍可登录，避免管理入口被误封。
+    if (ipBanned(ctx.ip) && userLevel(u) === 'user') fail('当前 IP 已被封禁，只能浏览首页', 403);
     const token = createSession(u.uid);
     return ok({ me: publicUser(u) }, { setCookie: cookieHeader(token, false, ctx.secure) });
   });

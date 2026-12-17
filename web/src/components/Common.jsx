@@ -173,16 +173,16 @@ export function UserAvatar({ uid, name = '', size = 32, className = '' }) {
   return <Avatar src={meta?.avatar || ''} name={name} size={size} className={className} />;
 }
 
-export function UserTag({ value, className = '' }) {
+export function UserTag({ value, tone = '', className = '' }) {
   if (!value) return null;
-  return <span className={`uc-tag${className ? ` ${className}` : ''}`}>{value}</span>;
+  return <span className={`uc-tag${tone ? ` tone-${tone}` : ''}${className ? ` ${className}` : ''}`}>{value}</span>;
 }
 
 export function UserName({ uid, name, className = '', style }) {
   const meta = useUserMeta(uid);
   return <span className={`uc-${meta?.name_class || 'gray'}${className ? ` ${className}` : ''}`} style={style}>
     {name || (uid ? `UID ${uid}` : '—')}
-    <UserTag value={meta?.tag} />
+    <UserTag value={meta?.tag} tone={meta?.name_class} />
   </span>;
 }
 
@@ -191,11 +191,11 @@ export function UserLink({ uid, name, nickname, avatar = '', className = '', siz
   const meta = useUserMeta(uid);
   if (!uid) return <span className={`uc-${meta?.name_class || 'gray'}${className ? ` ${className}` : ''}`}>{label}</span>;
   const cls = `uc-${meta?.name_class || 'gray'}`;
-  if (plain) return <Link className={className} to={`/user/${uid}`}><span className={cls}>{label}<UserTag value={meta?.tag} /></span></Link>;
+  if (plain) return <Link className={className} to={`/user/${uid}`}><span className={cls}>{label}<UserTag value={meta?.tag} tone={meta?.name_class} /></span></Link>;
   return (
     <Link className={`ulink${className ? ` ${className}` : ''}`} to={`/user/${uid}`}>
       <Avatar src={avatar || meta?.avatar || ''} name={label} size={size} />
-      <span className={cls}>{label}<UserTag value={meta?.tag} /></span>
+      <span className={cls}>{label}<UserTag value={meta?.tag} tone={meta?.name_class} /></span>
     </Link>
   );
 }

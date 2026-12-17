@@ -70,7 +70,9 @@ export function userNameClass(user) {
 
 export function userTag(user) {
   if (!user) return '';
-  return userLevel(user) !== 'user' && !Number(user.hide_purple || 0) ? (user.tag || '') : '';
+  // 标签对所有拥有它的用户展示；「藏紫」只隐藏紫色管理身份与紫名，不隐藏标签，
+  // 标签颜色由 user.name_class 决定（藏紫后自然跟随估值颜色）。
+  return user.tag || '';
 }
 
 export function permCount(user) { return popcount(permMask(user) & GRANTABLE_MASK); }

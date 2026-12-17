@@ -122,6 +122,21 @@ export function canViewProblem(user, p) {
   return domain === 'link';
 }
 
+// 测试数据（data/<seq>.in|.out）的下载权限：
+//   1) 题目本身必须对请求者可见，与题目页的可见性保持一致；
+//   2) 样例测试点随题面公开，可见者都能下载；
+//   3) 正式测试点就是答案数据，只有出题人和题目管理员能下载，
+//      否则任何人拉到测试点就能写死答案 AC，破坏评测公平性。
+export function canDownloadCase(user, p, caseCfg) {
+  if (!p) return [false, '题目不存在'];
+  if (!canViewProblem(user, p)) return [false, '题目不可见'];
+  if (caseCfg && caseCfg.is_sample) return [true, ''];
+  if (!user) return [false, '请先登录'];
+  if (Number(user.uid) === Number(p.owner_uid)) return [true, ''];
+  if (isSuperUser(user) || hasPerm(user, 'problem')) return [true, ''];
+  return [false, '只有出题人或题目管理员可以下载测试数据'];
+}
+
 export function createProblem(user, data) {
   const uid = Number(user.uid) || 0;
   const title = String(data.title || '').trim().slice(0, 200);

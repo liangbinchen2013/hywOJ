@@ -201,7 +201,7 @@ export default function UserPage({ settings = false }) {
   const ratingSpan = Math.max(1, ratingHi - ratingLo);
 
   return <div className="grid" style={{ gap: 14 }}>
-    <Card title={<span className="profile-title"><Avatar src={u.avatar} name={u.username} size={44} /><span className={`uc-${u.name_class || 'gray'}`}>{u.username}<UserTag value={u.tag} /></span></span>} extra={<div className="row wrap" style={{ gap: 8 }}>
+    <Card title={<span className="profile-title"><Avatar src={u.avatar} name={u.username} size={44} /><span className={`uc-${u.name_class || 'gray'}`}>{u.username}<UserTag value={u.tag} tone={u.name_class} /></span></span>} extra={<div className="row wrap" style={{ gap: 8 }}>
       <span className="meta">UID {u.uid}</span>
       {isSelf && <Link className="btn sm" to="/settings"><i className="fa-solid fa-gear" aria-hidden="true" /> 个人设置</Link>}
     </div>}>

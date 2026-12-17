@@ -18,10 +18,12 @@ export default function Team() {
   const [team, setTeam] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [members, setMembers] = useState([]);
+  const [membersLocked, setMembersLocked] = useState(false);
   const [items, setItems] = useState([]);
   const [canManage, setCanManage] = useState(false);
   const [pending, setPending] = useState({});
   const [addValue, setAddValue] = useState('');
+  const meUid = me?.uid || 0;
 
   const load = useCallback(async () => {
     setLoadError(null);
@@ -30,7 +32,15 @@ export default function Team() {
       setTeam(base.team); setCanManage(!!base.team?.can_manage); setLoadError(null);
       const suffix = tab ? `/${tab}` : '';
       if (tab === 'members') {
-        const d = await get(`/teams/${id}/members`); setMembers(d.members || []);
+        // 成员列表需要登录：未登录时只提示一下，不要把整个团队页变成错误页。
+        try {
+          const d = await get(`/teams/${id}/members`);
+          setMembers(d.members || []);
+          setMembersLocked(false);
+        } catch (e) {
+          setMembers([]);
+          setMembersLocked(e.status === 401 || e.status === 403);
+        }
       } else if (tab) {
         const d = await get(`/teams/${id}${suffix}`); setItems(d.items || []);
         if (tab === 'contests') {
@@ -42,7 +52,7 @@ export default function Team() {
         }
       }
     } catch (e) { setTeam(null); setLoadError(e); }
-  }, [id, tab, toast]);
+  }, [id, tab, toast, meUid]);
   useEffect(() => { load(); }, [load]);
   useEffect(() => { setAddValue(''); }, [tab]);
 
@@ -91,7 +101,9 @@ export default function Team() {
 
     {tab === 'members' && <>
       <Card title={`团队成员（${members.length}）`}>
-        <div className="table-wrap"><table className="tbl">
+        {membersLocked
+          ? <Empty text="登录后查看团队成员" icon="fa-solid fa-user-lock" />
+          : <div className="table-wrap"><table className="tbl">
           <thead><tr><th>成员</th><th>角色</th><th>加入时间</th><th>操作</th></tr></thead>
           <tbody>{members.map(m => <tr key={m.uid}>
             <td>{m.username ? <UserLink uid={m.uid} name={m.username} /> : `UID ${m.uid}`}</td>
@@ -105,7 +117,7 @@ export default function Team() {
                 <button className="btn sm danger" onClick={async () => { if (await appConfirm(`移除成员 ${m.username || m.uid}？`, { title: '移除成员', danger: true, confirmText: '移除' })) act(`/members/${m.uid}/remove`, {}); }}>移除</button>}
             </div></td>
           </tr>)}</tbody>
-        </table></div>
+        </table></div>}
       </Card>
       {canManage && <Card title="添加成员">
         <div className="row inline-form">

@@ -14,8 +14,13 @@ const HEALTH_CACHE_MS = 30000;
 const GATE_CACHE_MS = 2000;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
-const EXEMPT_EXACT = new Set(['/health', '/healthz', '/favicon.ico', '/robots.txt']);
-const EXEMPT_PREFIX = ['/cap-api/', '/api/cap/', '/static/cap/'];
+const EXEMPT_EXACT = new Set([
+  '/health', '/healthz', '/favicon.ico', '/favicon.svg', '/robots.txt',
+  // 登录页与登录/首屏公开接口放行：管理员即便在 Cap 不可用或浏览器被判定为自动化的环境下，
+  // 也能先登录拿到管理员会话，再依据管理员豁免进入并关闭/调整人机验证，避免把自己锁在门外。
+  '/login', '/api/auth/login', '/api/site', '/api/me',
+]);
+const EXEMPT_PREFIX = ['/cap-api/', '/api/cap/', '/static/cap/', '/assets/'];
 
 let healthCache = { at: 0, ok: false, detail: '尚未检测' };
 let gateHealth = { at: 0, ok: true, detail: '尚未检测' };

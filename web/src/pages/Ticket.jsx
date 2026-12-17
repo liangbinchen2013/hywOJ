@@ -4,7 +4,7 @@ import { get, post } from '../api.js';
 import { useApp } from '../context.jsx';
 import { Card, UserLink, MdEditor, Pager, LoadError } from '../components/Common.jsx';
 import { Markdown } from '../components/Markdown.jsx';
-import { ticketKindLabel, ticketStatusInfo, TICKET_STATUS } from '../tickets.js';
+import { ticketKindLabel, ticketStatusInfo, TICKET_STATUS, permissionLabel } from '../tickets.js';
 import { appConfirm } from '../alert.js';
 
 export default function Ticket() {
@@ -54,6 +54,10 @@ export default function Ticket() {
   if (!data) return <Card>加载中…</Card>;
   const t = data.ticket;
   const canManageTicket = !!(me && ['admin', 'senior', 'super'].includes(me.level) && (me.level === 'super' || me.perms?.ticket));
+  let requestedPerms = [];
+  if (['permission', 'perm'].includes(t.kind) && t.perm_items) {
+    try { const arr = JSON.parse(t.perm_items); if (Array.isArray(arr)) requestedPerms = arr; } catch { /* ignore legacy */ }
+  }
   return <div>
     <Card title={`工单 #${t.id} · ${t.title}`} extra={<div className="row wrap">
       <span className={`tag ${ticketStatusInfo(t.status).cls}`}>{ticketStatusInfo(t.status).label}</span>
@@ -68,6 +72,10 @@ export default function Ticket() {
         try { const r = await post(`/tickets/${id}/approve-perm`, {}); toast(r.message, 'success'); load(); }
         catch (e) { toast(e.message, 'error'); }
       }}>执行权限变更</button>}
+      {t.kind === 'tag' && canManageTicket && <button className="btn sm primary" onClick={async () => {
+        try { const r = await post(`/tickets/${id}/approve-tag`, {}); toast(r.message, 'success'); load(); }
+        catch (e) { toast(e.message, 'error'); }
+      }}>通过标签申请</button>}
       {t.kind === 'publish' && me?.perms?.problem && <button className="btn sm primary" onClick={async () => {
         try { const r = await post(`/tickets/${id}/approve-publish`, {}); toast(r.message, 'success'); load(); }
         catch (e) { toast(e.message, 'error'); }
@@ -86,6 +94,14 @@ export default function Ticket() {
         {t.author_edited_at && <> · 发布者修改于 {t.author_edited_at}</>}
         {data.can_author_edit === false && Number(me?.uid) === Number(t.uid) && <> · 本工单今天已修改过，明天可再次修改</>}
       </div>
+      {t.kind === 'tag' && t.tag_item && <div className="rulebox" style={{ marginBottom: 10 }}>
+        申请的标签：<span className="uc-tag" style={{ marginLeft: 0 }}>{t.tag_item}</span>
+      </div>}
+      {requestedPerms.length > 0 && <div className="rulebox" style={{ marginBottom: 10 }}>
+        申请权限：{requestedPerms.map((it, i) => <span key={i} className="tag blue" style={{ marginRight: 6 }}>
+          {permissionLabel(it.target)} · {it.action === 'revoke' ? '解除' : '授予'}
+        </span>)}
+      </div>}
       <Markdown text={t.content} mentions quickLinks />
       {data.parent && <div className="rulebox" style={{ marginTop: 10 }}>
         母工单：<Link to={`/ticket/${data.parent.id}`}>#{data.parent.id} {data.parent.title}</Link>

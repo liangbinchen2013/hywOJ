@@ -1,4 +1,5 @@
 const TOKEN_KEY = 'hywoj_token';
+let gateRedirecting = false;
 
 export async function api(path, options = {}) {
   const { method = 'GET', body, headers = {}, raw = false, signal } = options;
@@ -27,6 +28,14 @@ export async function api(path, options = {}) {
     // instead of an endless loading indicator.
     const err = new Error(data.error || `请求失败 (${res.status})`);
     err.status = res.status;
+    // 未通过人机验证时自动跳回入口/刷新，让浏览器看到验证页而不是停留在报错界面。
+    if (res.status === 401 && data.error === '请先完成人机验证' && typeof window !== 'undefined' && !gateRedirecting) {
+      gateRedirecting = true;
+      const p = window.location.pathname;
+      if (p === '/login' || p === '/register') window.location.assign('/');
+      else window.location.reload();
+      setTimeout(() => { gateRedirecting = false; }, 5000);
+    }
     throw err;
   }
   return data;

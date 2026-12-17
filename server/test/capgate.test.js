@@ -41,10 +41,10 @@ test('gate page is Cloudflare-style, self-hosts assets and relabels ray id', () 
 });
 
 test('exempt paths never trigger the gate', () => {
-  for (const p of ['/health', '/healthz', '/favicon.ico', '/cap-api/site/challenge', '/api/cap/verify', '/static/cap/widget.js']) {
+  for (const p of ['/health', '/healthz', '/favicon.ico', '/favicon.svg', '/login', '/api/auth/login', '/api/site', '/api/me', '/assets/index.js', '/cap-api/site/challenge', '/api/cap/verify', '/static/cap/widget.js']) {
     assert.equal(capExempt(p), true, p);
   }
-  for (const p of ['/', '/api/site', '/problems', '/static/widgets/other.js', '/api/admin/cap']) {
+  for (const p of ['/', '/problems', '/api/contests', '/static/widgets/other.js', '/api/admin/cap']) {
     assert.equal(capExempt(p), false, p);
   }
 });

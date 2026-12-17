@@ -12,10 +12,19 @@ export default function TicketEdit() {
   const nav = useNavigate();
   const { me, toast } = useApp();
   const [form, setForm] = useState(isNew
-    ? { kind: 'other', title: '', content: '', perm_items: '', problem_id: '', article_id: '' }
+    ? { kind: 'other', title: '', content: '', tag_item: '', problem_id: '', article_id: '' }
     : null);
+  const [permDefs, setPermDefs] = useState([]);
+  const [permSel, setPermSel] = useState({});
   const [loadError, setLoadError] = useState(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!isNew) return;
+    get('/me/permissions')
+      .then(d => setPermDefs((d.permissions || []).filter(p => p.key !== 'superadmin')))
+      .catch(() => {});
+  }, [isNew]);
 
   const load = () => {
     if (isNew) return;
@@ -43,9 +52,19 @@ export default function TicketEdit() {
     try {
       if (isNew) {
         if (!form.content.trim()) return toast('请填写工单内容', 'error');
-        let perm_items;
-        try { perm_items = form.perm_items ? JSON.parse(form.perm_items) : undefined; } catch { throw new Error('权限项 JSON 格式错误'); }
-        const r = await post('/tickets', { ...form, perm_items });
+        const payload = { ...form };
+        if (form.kind === 'permission') {
+          const items = Object.entries(permSel)
+            .filter(([, action]) => action === 'grant' || action === 'revoke')
+            .map(([target, action]) => ({ target, action }));
+          if (!items.length) return toast('请至少选择一项要申请或解除的权限', 'error');
+          payload.perm_items = items;
+        }
+        if (form.kind === 'tag') {
+          if (!form.tag_item.trim()) return toast('请填写要申请的标签', 'error');
+          payload.tag_item = form.tag_item.trim();
+        }
+        const r = await post('/tickets', payload);
         toast('工单已提交', 'success');
         nav(`/ticket/${r.id}`);
       } else {
@@ -78,9 +97,28 @@ export default function TicketEdit() {
         <input className="input" maxLength={200} value={form.title} onChange={e => setF('title', e.target.value)} /></label>
       <label className="field"><span>内容</span>
         <MdEditor value={form.content} onChange={v => setF('content', v)} minHeight={260} /></label>
-      {isNew && form.kind === 'permission' && <label className="field">
-        <span>{'申请权限（JSON，如 [{"target":"problem","action":"grant"}]）'}</span>
-        <textarea className="textarea" style={{ minHeight: 80 }} value={form.perm_items} onChange={e => setF('perm_items', e.target.value)} /></label>}
+      {isNew && form.kind === 'permission' && <div className="field">
+        <span>申请权限</span>
+        <p className="meta" style={{ margin: '0 0 8px' }}>选择要申请授予或解除的权限项，管理员审批后会自动执行对应变更。</p>
+        {permDefs.length ? <div className="grid cols-2" style={{ gap: 8 }}>
+          {permDefs.map(p => <div key={p.key} className="row" style={{ gap: 8, alignItems: 'center', padding: '7px 9px', border: '1px solid var(--border)', borderRadius: 8 }}>
+            <span style={{ minWidth: 108 }}>{p.name}{p.super_only ? <span className="meta">（仅超管可批）</span> : null}</span>
+            <select className="select" style={{ width: 112 }} value={permSel[p.key] || ''}
+              onChange={e => setPermSel(prev => ({ ...prev, [p.key]: e.target.value }))}>
+              <option value="">不申请</option>
+              <option value="grant">申请授予</option>
+              <option value="revoke">申请解除</option>
+            </select>
+            <span className="meta" style={{ flex: 1, minWidth: 0 }}>{p.desc}</span>
+          </div>)}
+        </div> : <span className="meta">正在加载权限项…</span>}
+      </div>}
+      {isNew && form.kind === 'tag' && <label className="field">
+        <span>申请的标签</span>
+        <input className="input" maxLength={24} value={form.tag_item} onChange={e => setF('tag_item', e.target.value)}
+          placeholder="最多 4 个汉字或 6 个英文字母，例如：青风" />
+        <span className="meta">管理员通过后，标签会显示在你的用户名后方，颜色与用户名颜色一致。</span>
+      </label>}
       {isNew && ['problem', 'problem_improve', 'publish', 'contest'].includes(form.kind) && <label className="field">
         <span>{form.kind === 'contest' ? '比赛 ID' : '题目 ID'}</span>
         <input className="input" value={form.problem_id} onChange={e => setF('problem_id', e.target.value)} /></label>}
