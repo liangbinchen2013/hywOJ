@@ -290,29 +290,34 @@ Cap 人机验证的开关与密钥存于 `settings` 表（`cap_gate_enabled` / `
 
 评测可以拆到多台只跑评测的服务器上：主站（管理后台「评测与沙箱 → 远程评测节点」）维护节点列表，提交/重测时先探测节点健康状态，优先派发到健康节点，失败自动换下一台，全部不可用时回退本机评测。评测节点只需要 Node.js 22 与评测工具链，**不需要数据库、前端或 `npm install`**。
 
-评测节点准备（Ubuntu / Debian 示例）：
+评测节点准备（Ubuntu / Debian 示例）。节点直接拉取 GitHub 上的公开仓库即可，**不需要从主站传文件**，也不需要 `npm install`、前端或数据库：
 
 ```sh
-# 1. 系统依赖
-sudo apt update && sudo apt install -y bubblewrap g++ gcc python3
+# 1. 系统依赖 + Node.js 22（NodeSource 安装到 /usr/bin/node）
+sudo apt update && sudo apt install -y bubblewrap g++ gcc python3 git curl
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
+node -v   # 应为 v22.x
 
-# 2. 只需要 server/ 与 toolchain/（把这两个目录放到节点机同一路径下）
-#    例如从主站仓库拷过去：
-rsync -av --exclude node_modules --exclude data --exclude run \
-  ubuntu@主站IP:/home/ubuntu/hywOJ/server  /home/ubuntu/hywOJ/
-rsync -av ubuntu@主站IP:/home/ubuntu/hywOJ/toolchain /home/ubuntu/hywOJ/
+# 2. 从 GitHub 拉取代码（仓库中已包含 server/ 与 toolchain/ 源码；
+#    data/、run/、node_modules/、web/dist/ 被 .gitignore 排除，不会拉取）
+git clone --depth 1 https://github.com/traveler-end-future/hywOJ.git /home/ubuntu/hywOJ
 
-# 3. 首次在节点机上构建评测辅助程序（缺少时）
+# 3. 首次在节点机上构建评测辅助程序（仓库只带源码，不带 Linux 二进制）
 cd /home/ubuntu/hywOJ
 gcc -O2 -o toolchain/ojruns toolchain/ojruns.c
 sh toolchain/build_cqq.sh
 
-# 4. 前台试跑（生成一个随机令牌）
+# 4. 前台试跑（令牌自定，至少 8 位）
 HYWOJ_JUDGE_TOKEN='替换为至少8位的随机令牌' \
 HYWOJ_JUDGE_PORT=8100 \
 HYWOJ_JUDGE_NAME=node1 \
-/home/ubuntu/hywOJ/.node/bin/node server/src/judge-node.js
+node server/src/judge-node.js
 ```
+
+> 如果节点机无法直接访问 GitHub，也可以用 `https://github.com/traveler-end-future/hywOJ/archive/refs/heads/main.tar.gz` 下载源码包（或在任意能访问 GitHub 的机器上 `git archive` / `git clone` 后把 `server/` 与 `toolchain/` 打包拷过来）；不要从主站拷 `data/`、`run/`、`node_modules/`。
+>
+> 更新节点：`cd /home/ubuntu/hywOJ && git pull --ff-only && sudo systemctl restart hywoj-judge`。只有 `toolchain/` 源码变化时才需要重新执行 `gcc` / `sh toolchain/build_cqq.sh`。
 
 另开终端验证（应返回 `"service":"hywoj-judge","ready":true`）：
 
@@ -335,7 +340,7 @@ Environment=HYWOJ_JUDGE_PORT=8100
 Environment=HYWOJ_JUDGE_TOKEN=替换为同一令牌
 Environment=HYWOJ_JUDGE_NAME=node1
 Environment=HYWOJ_JUDGE_JOBS=1
-ExecStart=/home/ubuntu/hywOJ/.node/bin/node server/src/judge-node.js
+ExecStart=/usr/bin/node server/src/judge-node.js
 Restart=always
 LimitNOFILE=65535
 
