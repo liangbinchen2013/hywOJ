@@ -299,19 +299,34 @@ export function strictBest(subs, full) {
   return Math.min(full, Math.round(sum));
 }
 
-export function standings(ct, user, { forceFull = false, vpMode = false } = {}) {
+export function standings(ct, user, { forceFull = false, vpMode = false, vpUid = 0 } = {}) {
   const s = contestSettings(ct);
   const now = nowStr();
+  const ownVpUid = vpMode ? (Number(vpUid) || 0) : 0;
   let [mode, note] = forceFull ? ['full', ''] : contestBoardMode(ct, user, now);
   const hidden = mode === 'hidden';
   const starts = {};
-  const allRows = db.prepare('SELECT * FROM submissions WHERE contest_id=? AND COALESCE(vp,0)>0 ORDER BY id').all(ct.id)
-    .concat(db.prepare('SELECT * FROM submissions WHERE contest_id=? AND COALESCE(vp,0)=0 ORDER BY id').all(ct.id));
+  const allRows = ownVpUid
+    ? (() => {
+        const ids = db.prepare('SELECT id FROM vp_sessions WHERE contest_id=? AND uid=?').all(ct.id, ownVpUid).map(r => Number(r.id));
+        if (!ids.length) return [];
+        return db.prepare(`SELECT * FROM submissions WHERE contest_id=? AND COALESCE(vp,0) IN (${ids.map(() => '?').join(',')}) ORDER BY id`).all(ct.id, ...ids);
+      })()
+    : db.prepare('SELECT * FROM submissions WHERE contest_id=? AND COALESCE(vp,0)>0 ORDER BY id').all(ct.id)
+      .concat(db.prepare('SELECT * FROM submissions WHERE contest_id=? AND COALESCE(vp,0)=0 ORDER BY id').all(ct.id));
   let rows = allRows; const pending = new Set();
   if (vpMode) {
-    const sess = new Map(db.prepare('SELECT * FROM vp_sessions WHERE contest_id=?').all(ct.id).map(r => [r.id, r]));
+    const sessRows = ownVpUid
+      ? db.prepare('SELECT * FROM vp_sessions WHERE contest_id=? AND uid=?').all(ct.id, ownVpUid)
+      : db.prepare('SELECT * FROM vp_sessions WHERE contest_id=?').all(ct.id);
+    const sess = new Map(sessRows.map(r => [Number(r.id), r]));
     for (const r of allRows) { const ss = sess.get(Number(r.vp) || 0); if (ss && !starts[r.uid]) starts[r.uid] = ss.start_at; }
-    mode = 'full'; note = '';
+    if (ownVpUid) {
+      // 普通用户的 VP 榜单只含自己的 VP 提交，并沿用同一隐藏/封榜规则。
+      if (mode === 'frozen') rows = rows.filter(r => String(r.created_at || '') <= s.freeze_time);
+    } else {
+      mode = 'full'; note = '';
+    }
   } else {
     rows = allRows.filter(r => !r.vp);
     if (mode === 'frozen') {

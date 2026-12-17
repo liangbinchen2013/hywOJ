@@ -61,7 +61,15 @@ export function registerContestRoutes(r) {
 
   r.get('/api/contests/:cid/standings', ctx => {
     const ct = getContest(ctx.user, parseId(ctx, 'cid'));
-    return ok(standings(ct, ctx.user, { forceFull: ctx.query.full === '1', vpMode: ctx.query.vp === '1' }));
+    const mgr = isContestManagerView(ctx.user, ct);
+    const wantVp = ctx.query.vp === '1';
+    const ownVp = wantVp && !mgr && !!ctx.user && !!activeVp(ct.id, ctx.user.uid);
+    return ok(standings(ct, ctx.user, {
+      // full / 全量 VP 榜单仅管理成员可用；普通用户只能看自己的 VP 提交并沿用隐藏/封榜规则。
+      forceFull: mgr && ctx.query.full === '1',
+      vpMode: wantVp && (mgr || ownVp),
+      vpUid: ownVp ? ctx.user.uid : 0,
+    }));
   });
 
   r.post('/api/contests/:cid/vp/start', ctx => {
