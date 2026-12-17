@@ -3,8 +3,8 @@ import path from 'node:path';
 import { db, logSandbox } from '../db.js';
 import { USERS_DIR, JUDGE_WORKERS, LANGS, MB, SUBMIT_MIN_GAP, PUBLIC_MODE } from '../config.js';
 import { nowStr, intOr, ValueError } from '../util.js';
-import { hasPerm } from '../auth.js';
-import { readProblemText, loadCaseCfg, readCase, caseCount } from './problems.js';
+import { hasPerm, isSuperUser } from '../auth.js';
+import { readProblemText, loadCaseCfg, readCase, caseCount, canViewProblem } from './problems.js';
 import { sandboxInfo, anomalies as sandboxAnomalies, selftest as sandboxSelftest, setAnomalySink } from '../sandbox.js';
 import {
   judgeCode, runOnInput, normalize, checkCodeSafety, compile, cancelSet,
@@ -84,6 +84,7 @@ export function submit(user, data, ip = '') {
   if (code.length < 10 || code.length > 64 * 1024) throw new ValueError('代码长度需在 10 ~ 65536 字符之间');
   const p = db.prepare('SELECT * FROM problems WHERE id=?').get(pid);
   if (!p) throw new ValueError('题目不存在');
+  if (!canViewProblem(user, p)) throw new ValueError('题目不可见');
   const last = RUN_LAST.get(uid) || 0;
   if (Date.now() - last < (PUBLIC_MODE ? SUBMIT_MIN_GAP : 1) * 1000) throw new ValueError('提交过于频繁，请稍后再试');
   RUN_LAST.set(uid, Date.now());
@@ -92,6 +93,11 @@ export function submit(user, data, ip = '') {
   if (contestId) {
     const ct = db.prepare('SELECT * FROM contests WHERE id=?').get(contestId);
     if (!ct) throw new ValueError('比赛不存在');
+    const canSeeContest = (ct.domain || 'public') === 'public' ||
+      hasPerm(user, 'contest') || isSuperUser(user) || Number(uid) === Number(ct.owner_uid);
+    if (!canSeeContest) throw new ValueError('比赛不可见');
+    const pids = String(ct.problem_ids || '').split(',').map(s => s.trim()).filter(Boolean);
+    if (!pids.includes(String(pid))) throw new ValueError('该题目不属于本场比赛');
     if (ct.judge_paused) throw new ValueError('本场比赛已暂停评测');
     if (!data.vp) {
       const isMgr = Number(uid) === Number(ct.owner_uid) || !!db.prepare('SELECT 1 FROM contest_managers WHERE contest_id=? AND uid=?').get(contestId, uid);
