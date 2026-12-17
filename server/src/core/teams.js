@@ -2,6 +2,7 @@ import { db } from '../db.js';
 import { nowStr, intOr, ValueError } from '../util.js';
 import { isSuperUser, hasPerm, notify } from '../auth.js';
 import { canViewProblem } from './problems.js';
+import { publicContest } from './contests.js';
 import { contestHiddenProblemIds } from './contestHide.js';
 import { assertNoSensitive } from './sensitive.js';
 
@@ -281,7 +282,8 @@ export function removeTeamList(teamId, lid, actor) {
 export function listTeamContests(teamId, viewer) {
   const rows = db.prepare(`SELECT ct.*,tc.added_by,tc.added_at FROM team_contests tc
     JOIN contests ct ON ct.id=tc.contest_id WHERE tc.team_id=? ORDER BY tc.id DESC`).all(intOr(teamId));
-  return rows.filter(r => resourceVisible(viewer, r, 'contest'));
+  return rows.filter(r => resourceVisible(viewer, r, 'contest'))
+    .map(r => ({ ...publicContest(r), added_by: r.added_by, added_at: r.added_at }));
 }
 
 export function addTeamContest(teamId, cid, actor) {

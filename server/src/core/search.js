@@ -1,6 +1,7 @@
 import { db } from '../db.js';
 import { isSuperUser, hasPerm } from '../auth.js';
 import { canViewProblem } from './problems.js';
+import { publicContest } from './contests.js';
 import { contestHiddenProblemIds, articleHiddenInContest } from './contestHide.js';
 
 function articleListable(a, user) {
@@ -57,7 +58,7 @@ export function globalSearch(user, qRaw) {
 
   const contests = db.prepare('SELECT * FROM contests ORDER BY id DESC LIMIT 200').all()
     .filter(c => contestVisible(c, user) && (String(c.title).includes(q) || String(c.description || '').includes(q)))
-    .slice(0, 10).map(({ description, problem_ids, ...c }) => c);
+    .slice(0, 10).map(c => { const { description, problem_ids, ...rest } = publicContest(c); return rest; });
 
   return { q, users, articles, problems, discussions, contests };
 }
